@@ -6,6 +6,7 @@ import {
   DEFAULT_ENVIRONMENT,
   FormSpec,
   isCommand,
+  NO_DATA_TOOLS_META_KEY,
   PREVIEW_META_KEY,
   THEME_META_KEY,
   VIEW_CONTENT_KEY,
@@ -127,7 +128,7 @@ export async function mountAppMcp(target: McpServer, options: AppMcpOptions): Pr
     return snapshot?.catalog.theme ?? undefined;
   }
 
-  /** What every render result carries: a fresh render id (views key their saved state by it), the theme and the preview flag. */
+  /** What every render result carries: a fresh render id (views key their saved state by it), the theme and the preview and no-data-tools flags. */
   async function rendered(extra: Record<string, unknown> = {}) {
     const current = await theme();
     const id = randomUUID();
@@ -136,6 +137,7 @@ export async function mountAppMcp(target: McpServer, options: AppMcpOptions): Pr
       _meta: {
         [VIEW_ID_META_KEY]: id,
         ...(options.preview ? { [PREVIEW_META_KEY]: true } : {}),
+        ...(dataTools ? {} : { [NO_DATA_TOOLS_META_KEY]: true }),
         ...(current ? { [THEME_META_KEY]: current } : {}),
         ...extra,
       },

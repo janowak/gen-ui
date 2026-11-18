@@ -228,7 +228,7 @@ Render it with `mount(component, render)`. `render` gets the same live context o
 |---|---|
 | `status` | `waiting` → `streaming` → `ready`, or `error` / `cancelled` |
 | `props` / `partial` | Validated props once ready; incomplete arguments while the model streams (preview only) |
-| `tools.call(name, args)` | Waits for the render result; returns `{ ok, data }`, or `{ ok: false, unavailable: true }` without calling in registry previews (no data tools there) |
+| `tools.call(name, args)` | Waits for the render result; returns `{ ok, data }`, or `{ ok: false, unavailable: true }` without calling where there are no data tools (the hosted connector, `app-mcp serve`, registry previews) |
 | `model.update(text)` / `model.send(text)` | Add context for the model's next turn / post a message as the user |
 | `useState(initial, key?)` | `useState`-style state kept per render: `[value, setValue, { restored, persistence, flush }]`. A re-rendered message comes back as the user left it |
 | `viewId` | The render id, once the result arrived. Pass it to submit tools as an idempotency key |

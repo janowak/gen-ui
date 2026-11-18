@@ -1,4 +1,4 @@
-import { PREVIEW_META_KEY, Theme, THEME_META_KEY } from "@app-mcp/format";
+import { NO_DATA_TOOLS_META_KEY, PREVIEW_META_KEY, Theme, THEME_META_KEY } from "@app-mcp/format";
 import type { App, McpUiDisplayMode } from "@modelcontextprotocol/ext-apps";
 import { z } from "zod";
 import type { ComponentDefinition } from "./define.js";
@@ -23,7 +23,8 @@ export type DeepPartial<T> = T extends readonly (infer U)[]
 export interface ComponentTools<T extends string> {
   /**
    * Resolves once the render result arrived: whether tools can be called. False in registry previews
-   * (the tools live on the company's own server) and after a failed or cancelled render.
+   * and on servers with no data tools, such as the hosted connector (the tools live on the company's
+   * own server), and after a failed or cancelled render.
    */
   available(name: T): Promise<boolean>;
   /**
@@ -229,7 +230,14 @@ export function createRuntime<P extends z.ZodObject, T extends string>(
       status = "error";
       error = readToolResult(`render_${component.name}`, result).text || "The server could not render this component.";
     }
-    blocked = meta[PREVIEW_META_KEY] === true ? "Tools don't run in previews." : result.isError === true ? "The render failed." : undefined;
+    blocked =
+      meta[PREVIEW_META_KEY] === true
+        ? "Tools don't run in previews."
+        : meta[NO_DATA_TOOLS_META_KEY] === true
+          ? "This server has no data tools."
+          : result.isError === true
+            ? "The render failed."
+            : undefined;
     settle();
     onChange();
   };

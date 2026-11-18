@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { PREVIEW_META_KEY, THEME_META_KEY, VIEW_CONTENT_KEY, VIEW_ID_META_KEY } from "@app-mcp/format";
+import { NO_DATA_TOOLS_META_KEY, PREVIEW_META_KEY, THEME_META_KEY, VIEW_CONTENT_KEY, VIEW_ID_META_KEY } from "@app-mcp/format";
 import { Client } from "@modelcontextprotocol/client";
 import { InMemoryTransport, McpServer } from "@modelcontextprotocol/server";
 import { beforeAll, describe, expect, it } from "vitest";
@@ -58,6 +58,7 @@ describe("mountAppMcp", () => {
     const result = await client.callTool({ name: "render_form", arguments: form });
     expect(result.isError).toBeFalsy();
     expect(result._meta).not.toHaveProperty(PREVIEW_META_KEY);
+    expect(result._meta).not.toHaveProperty(NO_DATA_TOOLS_META_KEY);
     expect(result._meta?.[THEME_META_KEY]).toEqual({ light: { primary: "#4f46e5" } });
 
     const again = await client.callTool({ name: "render_form", arguments: form });
@@ -130,6 +131,8 @@ describe("mountAppMcp", () => {
       arguments: { fields: [{ name: "notes", label: "Notes", type: "textarea" }] },
     });
     expect(inline.isError).toBeFalsy();
+    // Views read this and skip tool calls instead of failing on a tool the server doesn't have.
+    expect(inline._meta?.[NO_DATA_TOOLS_META_KEY]).toBe(true);
   });
 });
 

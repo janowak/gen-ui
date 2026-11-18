@@ -1,4 +1,4 @@
-import { PREVIEW_META_KEY, THEME_META_KEY, VIEW_CONTENT_KEY, VIEW_ID_META_KEY } from "@app-mcp/format";
+import { NO_DATA_TOOLS_META_KEY, PREVIEW_META_KEY, THEME_META_KEY, VIEW_CONTENT_KEY, VIEW_ID_META_KEY } from "@app-mcp/format";
 import { App } from "@modelcontextprotocol/ext-apps";
 import { AppBridge } from "@modelcontextprotocol/ext-apps/app-bridge";
 import { InMemoryTransport } from "@modelcontextprotocol/server";
@@ -117,6 +117,15 @@ describe("component runtime", () => {
 
     expect(await ctx.tools.call("save_rating", { stars: 4 })).toMatchObject({ ok: false, unavailable: true });
     expect(await ctx.tools.available("save_rating")).toBe(false);
+    expect(calls).toEqual([]);
+  });
+
+  it("calls no tools on a server without data tools", async () => {
+    const { ctx, bridge, calls } = await host();
+    await bridge.sendToolInput({ arguments: { question: "Q" } });
+    await bridge.sendToolResult(result({ [NO_DATA_TOOLS_META_KEY]: true }));
+
+    expect(await ctx.tools.call("save_rating", { stars: 4 })).toMatchObject({ ok: false, unavailable: true });
     expect(calls).toEqual([]);
   });
 
