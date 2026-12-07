@@ -13,9 +13,15 @@ dist-web
 .wrangler
 .dev.vars
 registry.env
-.claude/worktrees/
+.claude/
+CLAUDE.md
 
 # Registry static view artifacts and local asset stores
 apps/registry/dist-static/
 apps/registry/dist-static-views.txt
 *.sqlite.assets/
+*.sqlite.files/
+
+# Internal plans and status notes, kept locally, not published
+plans/
+*-PLAN.md
