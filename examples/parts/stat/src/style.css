@@ -1,0 +1,31 @@
+.stat {
+  height: 100%;
+  padding: 14px 16px;
+  border-radius: var(--app-mcp-radius, 12px);
+  border: 1px solid var(--color-border-primary, light-dark(#e5e5e5, #3e3e38));
+  background: var(--color-background-primary, light-dark(#fff, #262624));
+}
+.label {
+  font-size: 12px;
+  color: var(--color-text-secondary, #737373);
+}
+.value {
+  margin-top: 2px;
+  font-size: 26px;
+  font-weight: 650;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+.change {
+  margin-top: 4px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--color-text-secondary, #737373);
+}
+.change[data-trend="up"] {
+  color: light-dark(#15803d, #86efac);
+}
+.change[data-trend="down"] {
+  color: light-dark(#b91c1c, #fca5a5);
+}

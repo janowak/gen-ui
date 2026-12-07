@@ -5,9 +5,9 @@ import { createRegistryApp } from "./app.js";
 import { loadAssets, testDatabase } from "./testing.js";
 
 const HTML = (label: string) => `<!doctype html><html><body>${label}</body></html>`;
-const manifest = (version: string, props: Record<string, unknown> = { type: "object", properties: { question: { type: "string" } } }) => ({
+const PROPS = { type: "object", properties: { question: { type: "string" } } };
+const manifest = (props: Record<string, unknown> = PROPS) => ({
   name: "rating",
-  version,
   description: "Ask the user for a star rating.",
   props,
 });
@@ -37,11 +37,13 @@ async function call(method: string, path: string, token: string, body?: unknown)
   return { status: res.status, body: json };
 }
 
-const publish = (token: string, version: string, html: string, environment?: string, props?: Record<string, unknown>) =>
-  call("POST", "/v1/components", token, { manifest: manifest(version, props), html: HTML(html), environment });
+/** Publishes a build of rating; `html` tells one build from the next. The registry picks the version. */
+const publish = (token: string, html: string, environment?: string, props?: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
+  call("POST", "/v1/components", token, { manifest: manifest(props), html: HTML(html), environment, ...extra });
 const deploy = (token: string, name: string, version: string, environment: string) =>
   call("PUT", `/v1/components/${name}/environments/${environment}`, token, { version });
-const environments = async () => (await call("GET", "/v1/components", reader)).body.components[0].environments;
+const environments = async () =>
+  (await call("GET", "/v1/components", reader)).body.components.find((c: { name: string }) => c.name === "rating").environments;
 
 beforeAll(async () => {
   const { app, store } = createRegistryApp(await testDatabase(), { assets: await loadAssets() });
@@ -62,89 +64,142 @@ afterAll(() => server.close());
 describe("publishing to environments", () => {
   it("rejects missing and under-scoped tokens", async () => {
     expect((await call("GET", "/v1/components", "nope")).status).toBe(401);
-    expect((await publish(reader, "1.0.0", "v1")).status).toBe(403);
-    expect((await deploy(reader, "rating", "1.0.0", "prod")).status).toBe(403);
+    expect((await publish(reader, "a")).status).toBe(403);
+    expect((await deploy(reader, "rating", "1.1", "prod")).status).toBe(403);
   });
 
-  it("publishes to prod by default", async () => {
-    const published = await publish(publisher, "1.0.0", "v1");
+  it("publishes to prod by default, as revision 1 of line 1", async () => {
+    const published = await publish(publisher, "a");
     expect(published.status).toBe(201);
     expect(published.body).toEqual({
-      version: "1.0.0",
+      version: "1.1",
+      line: 1,
       hash: expect.stringMatching(/^[0-9a-f]{16}$/),
       created: true,
+      opened: false,
       environment: "prod",
-      environments: { prod: "1.0.0" },
+      environments: { prod: "1.1" },
       warnings: [],
     });
   });
 
-  it("publishes to another environment without touching prod", async () => {
-    const published = await publish(publisher, "1.1.0", "v1.1", "staging");
-    expect(published.body).toMatchObject({ environment: "staging", environments: { prod: "1.0.0", staging: "1.1.0" } });
+  it("gives a compatible build the line's next revision, in another environment without touching prod", async () => {
+    const published = await publish(publisher, "b", "staging");
+    expect(published.body).toMatchObject({ version: "1.2", environment: "staging", environments: { prod: "1.1", staging: "1.2" } });
   });
 
   it("fails for an environment that doesn't exist, saying how to create it", async () => {
-    const typo = await publish(publisher, "1.1.0", "v1.1", "stagng");
+    const typo = await publish(publisher, "b", "stagng");
     expect(typo.status).toBe(404);
     expect(typo.body.error).toContain("app-mcp env add stagng");
   });
 
-  it("treats re-publishing the same version and content as a no-op", async () => {
-    expect(await publish(publisher, "1.1.0", "v1.1", "staging")).toMatchObject({
+  it("treats re-publishing the same bundle as a no-op, and reuses its version elsewhere", async () => {
+    expect(await publish(publisher, "b", "staging")).toMatchObject({
       status: 200,
-      body: { created: false, environments: { staging: "1.1.0" } },
+      body: { version: "1.2", created: false, environments: { staging: "1.2" } },
     });
-    const changed = await publish(publisher, "1.1.0", "v1.1 rebuilt", "prod");
-    expect(changed.status).toBe(409);
-    expect(changed.body.error).toContain("app-mcp publish rating@1.1.0 --env prod");
-    expect(
-      (await call("POST", "/v1/components", publisher, { manifest: { ...manifest("1.1.0"), description: "Changed." }, html: HTML("v1.1") }))
-        .status,
-    ).toBe(409);
+    expect(await publish(publisher, "b", "prod")).toMatchObject({
+      status: 200,
+      body: { version: "1.2", created: false, environments: { prod: "1.2", staging: "1.2" } },
+    });
   });
 
-  it("serves exactly what was last published, older versions included", async () => {
-    expect((await publish(publisher, "0.9.0", "v0.9")).body.environments).toEqual({ prod: "0.9.0", staging: "1.1.0" });
-    // Going back is publishing the version again.
-    expect((await publish(publisher, "1.0.0", "v1")).body.environments).toEqual({ prod: "1.0.0", staging: "1.1.0" });
+  it("serves exactly what was last published: publishing an older bundle again goes back to its version", async () => {
+    expect((await publish(publisher, "a")).body).toMatchObject({
+      version: "1.1",
+      created: false,
+      environments: { prod: "1.1", staging: "1.2" },
+    });
   });
 
   it("deploys a published version to another environment without the bundle", async () => {
-    const deployed = await deploy(publisher, "rating", "1.1.0", "prod");
+    const deployed = await deploy(publisher, "rating", "1.2", "prod");
     expect(deployed).toMatchObject({
       status: 200,
-      body: { version: "1.1.0", created: false, environment: "prod", environments: { prod: "1.1.0", staging: "1.1.0" } },
+      body: { version: "1.2", created: false, environment: "prod", environments: { prod: "1.2", staging: "1.2" } },
     });
-    expect((await deploy(publisher, "rating", "3.0.0", "prod")).status).toBe(404);
-    expect((await deploy(publisher, "nope", "1.0.0", "prod")).status).toBe(404);
-    expect((await deploy(publisher, "rating", "1.1.0", "stagng")).status).toBe(404);
+    expect((await deploy(publisher, "rating", "3.1", "prod")).status).toBe(404);
+    expect((await deploy(publisher, "nope", "1.1", "prod")).status).toBe(404);
+    expect((await deploy(publisher, "rating", "1.2", "stagng")).status).toBe(404);
+    expect((await deploy(publisher, "rating", "1.2.0", "prod")).status).toBe(400);
   });
 
-  it("warns about breaking props changes instead of rejecting them", async () => {
+  it("opens a new line for a breaking props change, saying why", async () => {
     const breaking = { type: "object", properties: { prompt: { type: "string" } }, required: ["prompt"] };
-    const published = await publish(publisher, "1.2.0", "v1.2", "staging", breaking);
+    const published = await publish(publisher, "c", "staging", breaking);
     expect(published.status).toBe(201);
-    expect(published.body.warnings).toEqual([
-      'removed prop "question" (staging served 1.1.0)',
-      'newly required prop "prompt" (staging served 1.1.0)',
-    ]);
+    expect(published.body).toMatchObject({
+      version: "2.1",
+      line: 2,
+      opened: true,
+      environments: { prod: "1.2", staging: "2.1" },
+      warnings: ['removed prop "question" (against 1.2)', 'newly required prop "prompt" (against 1.2)'],
+    });
+    // The same breaking build again is that version, not another line.
+    expect((await publish(publisher, "c", "staging", breaking)).body).toMatchObject({ version: "2.1", created: false, opened: false });
+  });
+
+  it("keeps a fix on the line the environment serves, though another environment moved on", async () => {
+    expect((await publish(publisher, "a fixed")).body).toMatchObject({
+      version: "1.3",
+      opened: false,
+      warnings: [],
+      environments: { prod: "1.3", staging: "2.1" },
+    });
+  });
+
+  it("publishes to an older line on request, leaving the line new messages use alone", async () => {
+    const fixed = await publish(publisher, "a fixed again", "staging", PROPS, { line: 1 });
+    expect(fixed.body).toMatchObject({ version: "1.4", line: 1, created: true, environments: { prod: "1.3", staging: "2.1" } });
+    expect((await publish(publisher, "x", "staging", PROPS, { line: 9 })).status).toBe(404);
+    expect((await publish(publisher, "x", "staging", PROPS, { line: 1, newLine: true })).status).toBe(400);
+    // Published into a line whatever the change: the break is only reported.
+    const forced = await publish(publisher, "forced", "staging", PROPS, { line: 2 });
+    expect(forced.body).toMatchObject({ version: "2.2", opened: false });
+    expect(forced.body.warnings).toEqual(['removed prop "prompt" (published to line 2 anyway)']);
+  });
+
+  it("opens a new line on request, for a break the registry can't see", async () => {
+    expect((await publish(publisher, "d", "staging", PROPS, { newLine: true })).body).toMatchObject({
+      version: "3.1",
+      opened: true,
+      warnings: [],
+      environments: { prod: "1.3", staging: "3.1" },
+    });
+  });
+
+  it("opens a new line for a new allowed domain", async () => {
+    const withCsp = (html: string, connectDomains: string[]) =>
+      call("POST", "/v1/components", publisher, {
+        manifest: { name: "map", description: "Show a map.", props: { type: "object" }, csp: { connectDomains } },
+        html: HTML(html),
+      });
+    expect((await withCsp("a", ["https://tiles.example.com"])).body.version).toBe("1.1");
+    expect((await withCsp("b", ["https://tiles.example.com"])).body.version).toBe("1.2");
+    expect((await withCsp("c", ["https://tiles.example.com", "https://geo.example.com"])).body).toMatchObject({
+      version: "2.1",
+      warnings: ["new allowed domain https://geo.example.com (against 1.2)"],
+    });
+    // Dropping a domain blocks nothing a cached document allows.
+    expect((await withCsp("d", ["https://geo.example.com"])).body.version).toBe("2.2");
   });
 
   it("limits publish tokens to their environments", async () => {
-    expect((await publish(previewer, "1.3.0", "v1.3", "staging")).status).toBe(201);
-    expect(await publish(previewer, "1.3.0", "v1.3", "prod")).toEqual({
+    expect((await publish(previewer, "e", "staging")).body).toMatchObject({ version: "3.2", created: true });
+    expect(await publish(previewer, "e", "prod")).toEqual({
       status: 403,
       body: { error: "This token can't publish to prod (allowed: staging)" },
     });
-    expect((await deploy(previewer, "rating", "1.3.0", "prod")).status).toBe(403);
-    expect(await environments()).toEqual({ prod: "1.1.0", staging: "1.3.0" });
+    expect((await deploy(previewer, "rating", "3.2", "prod")).status).toBe(403);
+    expect(await environments()).toEqual({ prod: "1.3", staging: "3.2" });
   });
 
-  it("lists components with every environment's version", async () => {
+  it("lists components with every environment's version and all versions, newest first", async () => {
     const list = await call("GET", "/v1/components", reader);
     expect(list.body.components).toEqual([
-      { name: "rating", environments: { prod: "1.1.0", staging: "1.3.0" }, versions: ["1.3.0", "1.2.0", "1.1.0", "1.0.0", "0.9.0"] },
+      { name: "map", environments: { prod: "2.2" }, versions: ["2.2", "2.1", "1.2", "1.1"] },
+      { name: "rating", environments: { prod: "1.3", staging: "3.2" }, versions: ["3.2", "3.1", "2.2", "2.1", "1.4", "1.3", "1.2", "1.1"] },
     ]);
     expect((await call("GET", "/v1/components", otherReader)).body.components).toEqual([]);
     // The publish token CI or a developer published with can see the result.
@@ -181,7 +236,7 @@ describe("environments", () => {
   it("stops serving a component in an environment; its versions stay", async () => {
     expect((await call("PUT", "/v1/environments/dev", admin, { builtIns: true })).status).toBe(404);
     expect((await call("POST", "/v1/environments", admin, { name: "qa" })).status).toBe(201);
-    expect((await deploy(publisher, "rating", "1.0.0", "qa")).status).toBe(200);
+    expect((await deploy(publisher, "rating", "1.1", "qa")).status).toBe(200);
     expect((await call("DELETE", "/v1/components/rating/environments/qa", previewer)).status).toBe(403);
     expect((await call("DELETE", "/v1/components/rating/environments/qa", reader)).status).toBe(403);
     expect((await call("DELETE", "/v1/components/rating/environments/qa", publisher)).body).toEqual({
@@ -190,7 +245,7 @@ describe("environments", () => {
     });
     expect((await call("DELETE", "/v1/components/rating/environments/qa", publisher)).status).toBe(404);
     expect(await environments()).not.toHaveProperty("qa");
-    expect((await call("GET", "/v1/components", reader)).body.components[0].versions).toContain("1.0.0");
+    expect((await call("GET", "/v1/components", reader)).body.components[1].versions).toContain("1.1");
     expect((await call("DELETE", "/v1/environments/qa", admin)).status).toBe(200);
   });
 
@@ -200,9 +255,9 @@ describe("environments", () => {
     expect((await call("POST", "/v1/environments", admin, { name: "dev" })).body).toEqual({ name: "dev", path: `/w/acme/dev/mcp` });
     expect((await call("POST", "/v1/environments", admin, { name: "dev" })).status).toBe(409);
 
-    expect((await publish(publisher, "1.3.0", "v1.3", "dev")).status).toBe(200);
+    expect((await publish(publisher, "e", "dev")).status).toBe(200);
     expect((await call("DELETE", "/v1/environments/dev", admin)).status).toBe(200);
-    expect(await environments()).toEqual({ prod: "1.1.0", staging: "1.3.0" });
+    expect(await environments()).toEqual({ prod: "1.3", staging: "3.2" });
     expect((await call("DELETE", "/v1/environments/prod", admin)).status).toBe(400);
     expect((await call("DELETE", "/v1/environments/dev", admin)).status).toBe(404);
   });
@@ -390,30 +445,29 @@ describe("workflows", () => {
   });
 });
 
-describe("auto versioning", () => {
-  const auto = (html: string, extra: Record<string, unknown> = {}, environment?: string) =>
+describe("versions of a new component", () => {
+  const poll = (html: string, extra: Record<string, unknown> = {}, environment?: string) =>
     call("POST", "/v1/components", publisher, {
       manifest: { name: "poll", description: "Ask a poll.", props: { type: "object" }, ...extra },
       html: HTML(html),
       environment,
     });
 
-  it("starts at 0.1.0, bumps the patch on any change and keeps the version when nothing changed", async () => {
-    expect(await auto("a")).toMatchObject({ status: 201, body: { version: "0.1.0", created: true } });
-    expect(await auto("a")).toMatchObject({ status: 200, body: { version: "0.1.0", created: false } });
-    expect(await auto("b")).toMatchObject({ status: 201, body: { version: "0.1.1", created: true } });
-    expect(await auto("b", { description: "Ask a quick poll." })).toMatchObject({ status: 201, body: { version: "0.1.2" } });
+  it("start at 1.1, go up a revision on any change and stay when nothing changed", async () => {
+    expect(await poll("a")).toMatchObject({ status: 201, body: { version: "1.1", created: true } });
+    expect(await poll("a")).toMatchObject({ status: 200, body: { version: "1.1", created: false } });
+    expect(await poll("b")).toMatchObject({ status: 201, body: { version: "1.2", created: true } });
+    expect(await poll("b", { description: "Ask a quick poll." })).toMatchObject({ status: 201, body: { version: "1.3" } });
   });
 
-  it("reuses an older version with the same content instead of minting a new one", async () => {
-    expect(await auto("a", {}, "staging")).toMatchObject({
+  it("reuse an older version with the same content instead of minting a new one", async () => {
+    expect(await poll("a", {}, "staging")).toMatchObject({
       status: 200,
-      body: { version: "0.1.0", environments: { prod: "0.1.2", staging: "0.1.0" } },
+      body: { version: "1.1", environments: { prod: "1.3", staging: "1.1" } },
     });
   });
 
-  it("continues after a version set by hand", async () => {
-    expect((await auto("c", { version: "2.0.0" })).body.version).toBe("2.0.0");
-    expect((await auto("d")).body.version).toBe("2.0.1");
+  it("ignore a version in the manifest: the registry assigns them", async () => {
+    expect((await poll("c", { version: "9.0.0" })).body.version).toBe("1.4");
   });
 });

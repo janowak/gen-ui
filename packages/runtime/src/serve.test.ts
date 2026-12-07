@@ -33,7 +33,7 @@ describe("startServe", () => {
     await writeFile(join(dir, path), typeof content === "string" ? content : JSON.stringify(content));
   };
   const component = async (version: string) => {
-    await write("rating/dist/app-mcp.component.json", { ...manifest, version, bundle: "index.html" });
+    await write("rating/dist/app-mcp.component.json", { ...manifest, bundle: "index.html" });
     await write("rating/dist/index.html", `<p>rating ${version}</p>`);
   };
   const start = async (options: Partial<Parameters<typeof startServe>[0]> = {}) => {
@@ -85,7 +85,7 @@ describe("startServe", () => {
     await changed;
     await expect.poll(() => uriOf(client, "render_rating")).not.toBe(before);
     expect(await (await fetch(revisionUrl)).json()).toEqual({ revision: 2 });
-    expect(logs.some((line) => line.startsWith("rating@1.0.1 reloaded"))).toBe(true);
+    expect(logs.some((line) => line.startsWith("rating reloaded"))).toBe(true);
     expect((await client.readResource({ uri: before })).contents[0]).toMatchObject({ text: "<p>rating 1.0.0</p>" });
   });
 
@@ -114,5 +114,98 @@ describe("startServe", () => {
 
     await component("1.0.0");
     await expect.poll(async () => (await client.listTools()).tools.map((t) => t.name), { timeout: 3000 }).toContain("render_rating");
+  });
+
+  describe("parts", () => {
+    const note = {
+      name: "note",
+      description: "A short note.",
+      surfaces: ["part"],
+      props: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+      part: { js: "part.js", css: "part.css" },
+    };
+    const box = {
+      name: "box",
+      description: "A box around other parts.",
+      surfaces: ["part"],
+      children: true,
+      props: { type: "object" },
+      part: { js: "part.js" },
+    };
+    const parts = async () => {
+      await write("note/dist/app-mcp.component.json", note);
+      await write("note/dist/part.js", "export default {};");
+      await write("note/dist/part.css", ".note{}");
+      await write("box/dist/app-mcp.component.json", box);
+      await write("box/dist/part.js", "export default {};");
+      return start({ dirs: [join(dir, "note"), join(dir, "box")] });
+    };
+
+    it("offers one render_view tool for all parts, and no tool of their own", async () => {
+      const { url } = await parts();
+      const client = await connect(url!);
+      const { tools } = await client.listTools();
+      expect(tools.map((t) => t.name)).toEqual(expect.arrayContaining(["render_view"]));
+      expect(tools.map((t) => t.name)).not.toContain("render_note");
+      const description = tools.find((t) => t.name === "render_view")!.description!;
+      expect(description).toContain("- note: A short note.\n    props: { text: string }");
+      expect(description).toContain("- box (takes children)");
+    });
+
+    it("serves the view page with an import map and the parts it can load", async () => {
+      const { url } = await parts();
+      const origin = new URL(url!).origin;
+      const client = await connect(url!);
+      const content = (await client.readResource({ uri: await uriOf(client, "render_view") })).contents[0] as {
+        text: string;
+        _meta: { ui: { csp: { resourceDomains: string[] } } };
+      };
+      expect(content._meta.ui.csp.resourceDomains).toEqual([origin]);
+      const table = JSON.parse(/id="app-mcp-parts">(.*?)<\/script>/.exec(content.text)![1]!) as Record<
+        string,
+        { js: string; css?: string }
+      >;
+      expect(Object.keys(table)).toEqual(["note", "box"]);
+      expect(await (await fetch(table.note!.js)).text()).toBe("export default {};");
+      expect((await fetch(table.note!.css!)).headers.get("content-type")).toContain("text/css");
+
+      const { imports } = JSON.parse(/<script type="importmap">(.*?)<\/script>/.exec(content.text)![1]!) as {
+        imports: Record<string, string>;
+      };
+      const react = await fetch(imports.react!);
+      expect(react.headers.get("cache-control")).toContain("immutable");
+      expect(await react.text()).toContain("useState");
+    });
+
+    it("rejects a view that uses anything but the parts, telling the model what to fix", async () => {
+      const { url } = await parts();
+      const client = await connect(url!);
+      const ok = await client.callTool({
+        name: "render_view",
+        arguments: { parts: [{ component: "box", children: [{ component: "note", props: { text: "hi" } }] }] },
+      });
+      expect(ok.isError).toBeFalsy();
+      expect(ok.structuredContent).toHaveProperty("appMcp.id");
+
+      const bad = await client.callTool({
+        name: "render_view",
+        arguments: {
+          parts: [
+            { component: "html", props: { body: "<b>x</b>" } },
+            { component: "note", props: {}, children: [{ component: "note", props: { text: "a" } }] },
+          ],
+        },
+      });
+      expect(bad.isError).toBe(true);
+      const text = (bad.content as { text: string }[])[0]!.text;
+      expect(text).toContain('parts[0]: there is no part "html". Parts: note, box.');
+      expect(text).toMatch(/parts\[1\] \(note\) props: .*text/);
+      expect(text).toContain("parts[1] (note) takes no children.");
+    });
+
+    it("has no render_view over stdio-style sessions without an origin", async () => {
+      const { catalog } = await parts();
+      expect((await catalog.snapshot("prod")).view).toBeUndefined();
+    });
   });
 });

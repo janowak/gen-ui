@@ -1,4 +1,5 @@
-import { assetHeaders, type StaticHosting } from "./static-assets.js";
+import { assetHeaders, assetKind, type StaticHosting } from "./static-assets.js";
+import { memoryFiles, type RegistryFiles } from "./files.js";
 import { MAX_PUBLISH_BYTES } from "@app-mcp/format";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
@@ -22,6 +23,8 @@ export interface RegistryAppOptions {
   /** The views and pages the registry serves, loaded by the runtime it runs on. */
   assets: Assets;
   staticHosting?: StaticHosting;
+  /** Where bundles, component logs and environment catalogs are kept. Default: memory (tests, throwaway registries). */
+  files?: RegistryFiles;
   /** Let refresh URLs use http and private addresses. For self-hosted installs and tests. */
   allowPrivateWebhooks?: boolean;
   /** Public URL of the registry, for the absolute URLs hosts are given (the connector icon). Default: each request's origin. */
@@ -36,7 +39,11 @@ export interface RegistryAppOptions {
 
 /** The registry without management: the /v1 API and the end-user MCP. Runtime-neutral: Node and Workers share it. */
 export function createRegistryApp(db: Database, options: RegistryAppOptions): { app: Hono; store: Store; refresher: Refresher } {
-  const store = new Store(db, options.quotas);
+  const store = new Store(db, options.files ?? memoryFiles(), {
+    quotas: options.quotas,
+    hosting: options.staticHosting,
+    viewRuntime: options.assets.viewRuntime,
+  });
   const app = new Hono();
   app.use(bodyLimit({ maxSize: MAX_PUBLISH_BYTES * 2 }));
   if (options.staticHosting) {
@@ -54,12 +61,13 @@ export function createRegistryApp(db: Database, options: RegistryAppOptions): { 
         return c.notFound();
       await next();
     });
-    app.get(`${prefix}:key`, async (c) => {
-      const key = c.req.param("key");
-      if (!key || !/^[a-f0-9]{64}\.(js|css)$/.test(key)) return c.notFound();
+    app.get(`${prefix}*`, async (c) => {
+      const key = new URL(c.req.url).pathname.slice(prefix.length);
+      const kind = assetKind(key);
+      if (!kind) return c.notFound();
       const asset = await hosting.store.get(key);
       if (!asset) return c.notFound();
-      return new Response(new Uint8Array(asset.body), { headers: assetHeaders(asset.contentType) });
+      return new Response(new Uint8Array(asset.body), { headers: assetHeaders(asset.contentType, kind) });
     });
   }
   app.get("/health", (c) => c.json({ ok: true }));

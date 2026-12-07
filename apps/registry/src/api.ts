@@ -1,16 +1,13 @@
-import { componentMetadata } from "@app-mcp/format";
-import { contentHash } from "@app-mcp/runtime";
-import { externalize } from "./static-assets.js";
 import {
   Branding,
-  PublishManifest,
+  ComponentManifest,
   DEFAULT_ENVIRONMENT,
   EnvironmentName,
   MAX_BUNDLE_BYTES,
   MAX_PUBLISH_BYTES,
   MAX_ENVIRONMENT_INSTRUCTIONS,
   MAX_ICON_BYTES,
-  SEMVER,
+  VERSION,
   Theme,
   Workflow,
 } from "@app-mcp/format";
@@ -34,11 +31,18 @@ export const endUserPath = (slug: string, environment: string) =>
 const denied = (required: Scope, got: Scope) => `Requires ${required === "admin" ? "an" : "a"} ${required} token (got ${got})`;
 
 const PublishBody = z.object({
-  manifest: PublishManifest,
-  html: z.string().min(1),
+  manifest: ComponentManifest,
+  /** The page behind the component's own tool. Left out for a component that is only a part. */
+  html: z.string().min(1).optional(),
+  /** The part's module and styles, for a component that is a part. */
+  part: z.object({ js: z.string().min(1), css: z.string().optional() }).optional(),
   environment: EnvironmentName.default(DEFAULT_ENVIRONMENT),
+  /** Publish to this line whatever the change. */
+  line: z.number().int().min(1).optional(),
+  /** Open a new line whatever the change. */
+  newLine: z.boolean().optional(),
 });
-const DeployBody = z.object({ version: z.string().regex(SEMVER, "x.y.z") });
+const DeployBody = z.object({ version: z.string().regex(VERSION, "<line>.<revision>, like 3.14") });
 const EnvironmentBody = z.object({ name: EnvironmentName });
 const EnvironmentSettingsBody = z.object({ refreshUrl: z.url().nullable().optional(), builtIns: z.boolean().optional() });
 const TokenBody = z.object({
@@ -201,26 +205,17 @@ export function createApi(
 
   api.get("/components", anyToken(), async (c) => c.json({ components: await store.listComponents(ws(c)) }));
 
-  // CI: publish an immutable version and point an environment (default prod) at it, older versions included.
-  // The same version with the same content again is a no-op (200), so jobs can be re-run.
+  // CI: publish a bundle and point an environment (default prod) at it. The registry assigns the version.
+  // The same bundle again is a no-op (200), so jobs can be re-run.
   api.post("/components", auth("publish"), async (c) => {
-    const { manifest, html, environment } = PublishBody.parse(await body(c));
+    const { manifest, html, part, environment, line, newLine } = PublishBody.parse(await body(c));
+    if (line !== undefined && newLine) throw new RegistryError(400, "Pass a line or newLine, not both");
     allowPublish(c, environment);
     const limit = options.staticHosting ? MAX_PUBLISH_BYTES : MAX_BUNDLE_BYTES;
-    if (new TextEncoder().encode(html).byteLength > limit) throw new RegistryError(413, `Bundle exceeds ${limit} bytes`);
-    if (!/<html[\s>]/i.test(html)) throw new RegistryError(400, "Bundle must be a single-file HTML document");
-    await store.requireEnvironment(ws(c), environment);
-    const resource = options.staticHosting ? await externalize(html, options.staticHosting) : { html };
-    if (new TextEncoder().encode(resource.html).byteLength > MAX_BUNDLE_BYTES)
-      throw new RegistryError(413, `HTML shell exceeds ${MAX_BUNDLE_BYTES} bytes; move large inline markup into scripts or styles`);
-    const result = await store.publish(
-      ws(c),
-      manifest,
-      resource.html,
-      environment,
-      componentMetadata(manifest.csp, resource._meta),
-      contentHash(html),
-    );
+    const bytes = [html, part?.js, part?.css].reduce((sum, text) => sum + new TextEncoder().encode(text ?? "").byteLength, 0);
+    if (bytes > limit) throw new RegistryError(413, `Bundle exceeds ${limit} bytes`);
+    if (html !== undefined && !/<html[\s>]/i.test(html)) throw new RegistryError(400, "Bundle must be a single-file HTML document");
+    const result = await store.publish(ws(c), manifest, html, environment, { line, newLine, part });
     return c.json(result, result.created ? 201 : 200);
   });
 

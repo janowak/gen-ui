@@ -36,7 +36,7 @@ describe("app-mcp dev server", () => {
   it("serves the manifest fresh from the component definition", async () => {
     const res = await fetch(`${base}/__app_mcp/component.json`);
     expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ name: "fixture_badge", version: "2.1.0", tools: ["lookup"], contract: 1 });
+    expect(await res.json()).toMatchObject({ name: "fixture_badge", tools: ["lookup"], contract: 1 });
   });
 
   it("pushes file changes to the host page instead of letting Vite reload the view", async () => {

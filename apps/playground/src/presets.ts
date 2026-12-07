@@ -109,6 +109,58 @@ export const PRESETS: Record<string, { tool: string; args: Record<string, unknow
     tool: "render_rating",
     args: { question: "How was your last order?", subject: "order-1042" },
   },
+  "View (strict: header, stats, accordion, rating)": {
+    tool: "render_view",
+    args: {
+      title: "Order 1042",
+      parts: [
+        {
+          component: "header",
+          props: {
+            eyebrow: "Order #1042",
+            title: "Standing desk, oak",
+            subtitle: "Placed on 2 December by Ada Lovelace.",
+            badge: "Shipped",
+            tone: "good",
+          },
+        },
+        {
+          component: "columns",
+          children: [
+            { component: "stat", props: { label: "Total", value: "€ 649.00", change: "incl. € 108.17 VAT" } },
+            { component: "stat", props: { label: "Delivery", value: "3 days", change: "1 day faster than usual", trend: "up" } },
+            { component: "stat", props: { label: "Items", value: "2", change: "1 backordered", trend: "down" } },
+          ],
+        },
+        {
+          component: "accordion",
+          props: { sections: [{ title: "Shipping", hint: "DHL" }, { title: "Billing", hint: "Paid" }, { title: "Rate this order" }] },
+          children: [
+            {
+              component: "key_values",
+              props: {
+                items: [
+                  { label: "Carrier", value: "DHL Express" },
+                  { label: "Tracking", value: "JD0146000032881234" },
+                  { label: "Address", value: "12 Analytical Row, London" },
+                ],
+              },
+            },
+            {
+              component: "key_values",
+              props: {
+                items: [
+                  { label: "Method", value: "Visa ending 4242" },
+                  { label: "Invoice", value: "INV-2026-1042" },
+                ],
+              },
+            },
+            { component: "rating", props: { question: "How was this order?", subject: "order-1042" } },
+          ],
+        },
+      ],
+    },
+  },
   "Registry: manage components": { tool: "manage_components", args: {} },
   "Registry: theme controller": { tool: "open_theme_controller", args: {} },
   "Registry: preview rating (active environment)": { tool: "preview_rating", args: { question: "Preview: how was it?" } },

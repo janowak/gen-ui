@@ -2,7 +2,6 @@ import { defineComponent, z } from "@app-mcp/kit";
 
 export default defineComponent({
   name: "rating",
-  version: "1.2.0",
   title: "Star rating",
   description:
     "Ask the user to rate something from 1 to 5 stars (or up to `max`) inside the chat. Use it for quick satisfaction or quality feedback.",
@@ -12,4 +11,6 @@ export default defineComponent({
     max: z.number().int().min(3).max(10).optional().describe("Number of stars (default 5)."),
   }),
   tools: ["save_rating"],
+  // Its own render_rating tool, and a part the model can place in a view.
+  surfaces: ["tool", "part"],
 });

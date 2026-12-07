@@ -20,9 +20,8 @@ let ownerCookie: string;
 const redirectUri = "http://127.0.0.1:9/callback";
 
 const html = (label: string) => `<!doctype html><html><body>${label}</body></html>`;
-const rating = (version: string) => ({
+const rating = () => ({
   name: "rating",
-  version,
   description: "Ask for a star rating.",
   props: { type: "object", properties: { question: { type: "string" } }, required: ["question"] },
   tools: [],
@@ -109,8 +108,8 @@ beforeAll(async () => {
   const ws = await store.createWorkspace("acme");
   workspaceId = ws;
   await store.createEnvironment(ws, "staging");
-  await store.publish(ws, rating("1.0.0"), html("v1"));
-  await store.publish(ws, rating("1.1.0"), html("v1.1"), "staging");
+  await store.publish(ws, rating(), html("v1"));
+  await store.publish(ws, rating(), html("v1.1"), "staging");
 
   server = serve({ fetch: (req) => created.app.fetch(req), port: 0 });
   await new Promise((r) => server.once("listening", r));
@@ -186,14 +185,14 @@ describe("management MCP", () => {
     for (const name of ["theme_save", "component_remove", "built_ins_set"]) {
       expect((byName[name]!._meta as { ui: { visibility: string[] } }).ui.visibility).toEqual(["app"]);
     }
-    expect(byName.preview_rating?.title).toBe("Preview rating 1.0.0 (prod)");
+    expect(byName.preview_rating?.title).toBe("Preview rating 1.1 (prod)");
 
     const listed = await admin.callTool({ name: "manage_components", arguments: {} });
     expect(listed.structuredContent).toEqual({
       role: "admin",
       environment: "prod",
       environments: ["prod", "staging"],
-      components: [{ name: "rating", environments: { prod: "1.0.0", staging: "1.1.0" }, versions: ["1.1.0", "1.0.0"] }],
+      components: [{ name: "rating", environments: { prod: "1.1", staging: "1.2" }, versions: ["1.2", "1.1"] }],
       builtIns: true,
     });
 
@@ -202,7 +201,7 @@ describe("management MCP", () => {
     const switched = await admin.callTool({ name: "use_environment", arguments: { name: "staging" } });
     expect(switched.structuredContent).toMatchObject({ environment: "staging" });
     const staging = await mcpClient(token);
-    expect((await staging.listTools()).tools.find((t) => t.name === "preview_rating")?.title).toBe("Preview rating 1.1.0 (staging)");
+    expect((await staging.listTools()).tools.find((t) => t.name === "preview_rating")?.title).toBe("Preview rating 1.2 (staging)");
 
     const saved = await staging.callTool({ name: "theme_save", arguments: { theme: { light: { primary: "#16a34a" } } } });
     expect(saved.isError).toBeFalsy();
@@ -269,7 +268,7 @@ describe("management MCP", () => {
     await db.run("UPDATE user SET emailVerified = 1 WHERE email = ?", "omar@acme.test");
     const admin = await mcpClient(await accessToken(cookie));
     await store.createEnvironment(workspaceId, "qa");
-    await store.deployVersion(workspaceId, "rating", "1.0.0", "qa");
+    await store.deployVersion(workspaceId, "rating", "1.1", "qa");
 
     const off = await admin.callTool({ name: "built_ins_set", arguments: { enabled: false, environment: "qa" } });
     expect(off.structuredContent).toMatchObject({ environment: "qa", builtIns: false });
@@ -278,7 +277,7 @@ describe("management MCP", () => {
     const removed = await admin.callTool({ name: "component_remove", arguments: { name: "rating", environment: "qa" } });
     expect(removed.structuredContent).toMatchObject({
       environment: "qa",
-      components: [{ name: "rating", environments: { prod: "1.0.0", staging: "1.1.0" } }],
+      components: [{ name: "rating", environments: { prod: "1.1", staging: "1.2" } }],
     });
     expect((await admin.callTool({ name: "component_remove", arguments: { name: "rating", environment: "qa" } })).isError).toBe(true);
     await store.deleteEnvironment(workspaceId, "qa");

@@ -95,7 +95,7 @@ function hostContext(): McpUiHostContext {
 
 /** Yields growing prefixes of the arguments, like a model streaming JSON. */
 function* partials(args: Record<string, unknown>): Generator<Record<string, unknown>> {
-  const listKey = Array.isArray(args.fields) ? "fields" : undefined;
+  const listKey = ["fields", "parts"].find((key) => Array.isArray(args[key]));
   const rows = (args.data as { rows?: unknown[] } | undefined)?.rows;
   if (listKey) {
     const list = args[listKey] as unknown[];

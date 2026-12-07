@@ -214,13 +214,11 @@ body.console {
 }
 .console #stage iframe {
   display: block;
-  /* the view reports its content height; the border goes outside it */
-  box-sizing: content-box;
-  width: calc(100% - 2px);
+  /* bare, as in a chat host: every view draws its own card */
+  width: 100%;
   min-height: 200px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--card);
+  border: 0;
+  background: transparent;
 }
 .console.fullscreen #stage {
   position: fixed;
@@ -232,6 +230,4 @@ body.console {
 }
 .console.fullscreen #stage iframe {
   height: 100% !important;
-  border: 0;
-  border-radius: 0;
 }

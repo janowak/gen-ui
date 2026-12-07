@@ -13,6 +13,13 @@ export interface Assets {
   views: Record<ViewName | ManagementViewName, string>;
   /** Immutable CSP metadata for views externalized by the registry. */
   viewMetadata?: Partial<Record<ViewName | ManagementViewName, UiDocument["_meta"]>>;
+  /**
+   * The `render_view` runtime from @app-mcp/kit as read from disk: the page's script and the modules
+   * parts share. `hostViews` stores them and leaves `viewRuntime`.
+   */
+  viewRuntimeFiles?: { hash: string; files: Record<string, string> };
+  /** Hash of the stored view runtime: its files are the assets `v/<hash>/<name>.js`. Without it there is no `render_view`. */
+  viewRuntime?: string;
   /** Sign-in, consent, the web console and the CLI's sign-in page, built from web/ into dist-web/. */
   pages: Record<"sign-in" | "consent" | "manage" | "cli", string>;
 }
@@ -35,8 +42,14 @@ export function builtInViews(assets: Assets): Record<ViewName, ViewBundle> {
 
 /** Prepare every chat view before serving requests; website/auth pages remain ordinary pages. */
 export async function hostViews(assets: Assets, hosting: import("./static-assets.js").StaticHosting): Promise<Assets> {
-  const { externalize } = await import("./static-assets.js");
-  const hosted: Assets = { ...assets, views: { ...assets.views }, viewMetadata: {} };
+  const { externalize, viewRuntimeKey } = await import("./static-assets.js");
+  const { viewRuntimeFiles: runtime, ...rest } = assets;
+  const hosted: Assets = { ...rest, views: { ...assets.views }, viewMetadata: {} };
+  if (runtime) {
+    for (const [name, source] of Object.entries(runtime.files))
+      await hosting.store.put(viewRuntimeKey(runtime.hash, name), new TextEncoder().encode(source), "text/javascript; charset=utf-8");
+    hosted.viewRuntime = runtime.hash;
+  }
   for (const name of Object.keys(assets.views) as (ViewName | ManagementViewName)[]) {
     const resource = await externalize(assets.views[name], hosting);
     hosted.views[name] = resource.html;

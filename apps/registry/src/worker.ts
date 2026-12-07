@@ -1,4 +1,5 @@
 import hostedViewManifest from "../dist-static-views.txt";
+import { r2Files, type R2Bucket } from "./files.js";
 import type { StaticAssetStore } from "./static-assets.js";
 import consent from "../dist-web/consent.html";
 import signIn from "../dist-web/sign-in.html";
@@ -15,10 +16,9 @@ import type { ExecutionContext, Hono } from "hono";
 
 interface Env {
   DB: D1Binding;
-  ASSET_BUCKET: {
-    put(key: string, body: Uint8Array, options: { httpMetadata: { contentType: string } }): Promise<unknown>;
-    get(key: string): Promise<{ arrayBuffer(): Promise<ArrayBuffer>; httpMetadata?: { contentType?: string } } | null>;
-  };
+  // Public assets (content-addressed JS/CSS, pointers) at its root; the registry's own files under registry/,
+  // which the asset Worker never serves.
+  ASSET_BUCKET: R2Bucket;
   // Rate limiting bindings (wrangler.jsonc "ratelimits")
   WRITE_LIMITER?: RateLimiter;
   END_USER_MCP_LIMITER?: RateLimiter;
@@ -63,6 +63,9 @@ async function create(env: Env): Promise<Registry> {
         ? { body: new Uint8Array(await object.arrayBuffer()), contentType: object.httpMetadata?.contentType ?? "application/octet-stream" }
         : undefined;
     },
+    async delete(key) {
+      await env.ASSET_BUCKET.delete(key);
+    },
   };
   const staticHosting = { baseURL: settings.APP_MCP_ASSET_URL ?? "https://assets.app-mcp.com/assets/", store: assetStore };
   const assetBase = new URL(staticHosting.baseURL.endsWith("/") ? staticHosting.baseURL : `${staticHosting.baseURL}/`);
@@ -75,6 +78,7 @@ async function create(env: Env): Promise<Registry> {
   const { app, store, refresher } = createRegistryApp(db, {
     assets: hostedAssets,
     staticHosting,
+    files: r2Files(env.ASSET_BUCKET),
     baseURL: config.baseURL,
     quotas: config.mode === "hosted" ? HOSTED_QUOTAS : undefined,
     rateLimits: { writes: env.WRITE_LIMITER, endUserMcp: env.END_USER_MCP_LIMITER },

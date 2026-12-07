@@ -151,7 +151,7 @@ npm run app-mcp:publish
 
 In CI, set \`APP_MCP_TOKEN\` to a publish token instead (\`npx app-mcp token publish ci\`).
 
-Your workspace's MCP then offers \`render_${name}\`. The registry versions it: a changed build gets the next patch, an unchanged one is a no-op. To manage versions yourself, set \`version\` in \`src/component.ts\`.
+Your workspace's MCP then offers \`render_${name}\`. The registry versions it as \`<line>.<revision>\`: a compatible build is the next revision, which messages already rendered pick up too; a breaking props change opens a new line; an unchanged build is a no-op.
 
 Working with an AI coding agent? It reads \`AGENTS.md\`.
 `,

@@ -1,4 +1,4 @@
-import type { UiDocument } from "@app-mcp/runtime";
+import { viewDocument, type UiDocument } from "@app-mcp/runtime";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   DEFAULT_ENVIRONMENT,
@@ -6,8 +6,13 @@ import {
   type Branding,
   type Catalog,
   type CatalogComponent,
-  ComponentManifest,
-  type PublishManifest,
+  type ComponentManifest,
+  componentMetadata,
+  isPart,
+  isTool,
+  compareVersions,
+  MAX_BUNDLE_BYTES,
+  parseVersion,
   type IconType,
   type Theme,
   type Workflow,
@@ -16,9 +21,119 @@ import {
   slugify,
   WorkspaceSlug,
 } from "@app-mcp/format";
-import { breakingChanges, compareSemver, parseSemver } from "./compat.js";
+import { lineBreaks } from "./compat.js";
 import { statement, type Database, type Statement } from "./db.js";
+import { readJson, update, type RegistryFiles } from "./files.js";
 import type { Quotas } from "./quotas.js";
+import {
+  assetURL,
+  externalize,
+  pointerKey,
+  putPartFile,
+  VIEW_POINTER,
+  viewRuntimeKey,
+  writePointer,
+  type StaticHosting,
+} from "./static-assets.js";
+
+/** One published version in a component's log. Records are only ever added. */
+interface LogRecord {
+  /** `<line>.<revision>` */
+  version: string;
+  /** Hash of the bundle as it is stored and served. */
+  hash: string;
+  /** Hash of the bundle as it was built, before static hosting moved its scripts and styles out: what a re-publish is compared with. */
+  sourceHash: string;
+  manifest: ComponentManifest;
+  /** The part's module and styles, as asset keys. Set for a component that is a part. */
+  part?: PartKeys;
+  at: string;
+}
+
+/** A part's files in static hosting: content-addressed keys, `<sha256>.js` and `<sha256>.css`. */
+export interface PartKeys {
+  js: string;
+  css?: string;
+}
+interface ComponentLog {
+  records: LogRecord[];
+}
+
+/** What a line of a component serves in one environment. */
+export interface ServedLine {
+  version: string;
+  hash: string;
+  manifest: ComponentManifest;
+  part?: PartKeys;
+}
+
+/** The parts an environment's `render_view` page loads: the current line of every component that is one. */
+export function servedParts(state: EnvironmentFile): Record<string, PartKeys> {
+  const parts: Record<string, PartKeys> = {};
+  for (const [name, component] of Object.entries(state.components).sort(([a], [b]) => (a < b ? -1 : 1))) {
+    const line = currentLine(component);
+    if (line?.part && isPart(line.manifest)) parts[name] = line.part;
+  }
+  return parts;
+}
+export interface ServedComponent {
+  /** The line new messages get (the component's tool); null once the component was removed from the environment. */
+  current: number | null;
+  /** Every line the environment has served, by line number: messages rendered on one keep loading it. */
+  lines: Record<string, ServedLine>;
+}
+/** An environment's catalog file: everything it serves. `revision` goes up by one with every change. */
+export interface EnvironmentFile {
+  revision: number;
+  theme: Theme | null;
+  instructions: string | null;
+  workflows: Workflow[];
+  builtIns: boolean;
+  components: Record<string, ServedComponent>;
+}
+
+const emptyEnvironment = (): EnvironmentFile => ({
+  revision: 0,
+  theme: null,
+  instructions: null,
+  workflows: [],
+  builtIns: true,
+  components: {},
+});
+
+const logKey = (workspaceId: string, name: string) => `w/${workspaceId}/components/${name}.json`;
+const bundleKey = (workspaceId: string, hash: string) => `w/${workspaceId}/bundles/${hash}.json`;
+const environmentKey = (workspaceId: string, environment: string) => `w/${workspaceId}/environments/${environment}.json`;
+
+export const currentLine = (component: ServedComponent | undefined): ServedLine | undefined =>
+  component && component.current !== null ? component.lines[component.current] : undefined;
+
+/** The catalog an environment's MCP is built from: the line of each component new messages get. */
+export function toCatalog(environment: string, state: EnvironmentFile): Catalog {
+  const components: CatalogComponent[] = Object.entries(state.components)
+    .flatMap(([name, component]) => {
+      const line = currentLine(component);
+      return line ? [{ name, version: line.version, ref: String(component.current), hash: line.hash, manifest: line.manifest }] : [];
+    })
+    .sort((a, b) => (a.name < b.name ? -1 : 1));
+  return {
+    environment,
+    theme: state.theme,
+    components,
+    instructions: state.instructions,
+    workflows: state.workflows,
+    builtIns: state.builtIns,
+  };
+}
+
+export interface PublishOptions {
+  /** Publish to this line, whatever the change: a fix for messages rendered on an older line. */
+  line?: number;
+  /** Open a new line, whatever the change: for a break the registry can't see (behaviour, tool results). */
+  newLine?: boolean;
+  /** The part's module and styles, as built (`dist/part.js`, `dist/part.css`). For a component that is a part. */
+  part?: { js: string; css?: string };
+}
 
 const bundleHash = (html: string, resourceMeta?: Record<string, unknown>) =>
   sha256(resourceMeta ? JSON.stringify({ html, _meta: resourceMeta }) : html).slice(0, 16);
@@ -140,31 +255,37 @@ const nextRank = (user: string) => `(SELECT COALESCE(MAX(active_rank), 0) + 1 FR
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
 const newSecret = (scope: Scope) => `gnu_${scope}_${randomBytes(24).toString("base64url")}`;
 
-type EnvironmentRow = { name: string; revision: number; refresh_url: string | null; last_refresh: string | null; built_ins: number };
-const ENVIRONMENT_COLUMNS = "name, revision, refresh_url, last_refresh, built_ins";
-const environmentInfo = (row: EnvironmentRow): EnvironmentInfo => ({
+type EnvironmentRow = { name: string; refresh_url: string | null; last_refresh: string | null };
+const ENVIRONMENT_COLUMNS = "name, refresh_url, last_refresh";
+const environmentInfo = (row: EnvironmentRow, state: EnvironmentFile): EnvironmentInfo => ({
   name: row.name,
-  revision: row.revision,
+  revision: state.revision,
   refreshUrl: row.refresh_url,
   lastRefresh: row.last_refresh ? (JSON.parse(row.last_refresh) as LastRefresh) : null,
-  builtIns: Boolean(row.built_ins),
+  builtIns: state.builtIns,
 });
 
 export interface ComponentSummary {
   name: string;
-  /** The version each environment serves. */
+  /** The version each environment gives new messages. */
   environments: Record<string, string>;
+  /** Every published version, newest first. */
   versions: string[];
 }
 
 export interface PublishResult {
+  /** `<line>.<revision>` */
   version: string;
+  line: number;
   hash: string;
+  /** False when this bundle was already published: the environment was only pointed at it. */
   created: boolean;
+  /** The publish opened a new line; messages rendered on older lines stay on them. */
+  opened: boolean;
   environment: string;
-  /** The version each environment serves after the publish. */
+  /** The version each environment gives new messages after the publish. */
   environments: Record<string, string>;
-  /** Breaking props changes against the version the environment served before. */
+  /** Breaking changes: why a line was opened, or what was published into a line anyway. */
   warnings: string[];
 }
 
@@ -195,12 +316,10 @@ export interface EnvironmentChange {
 }
 
 /**
- * Whether a workspace is in use: more than one member, or anything published, saved, issued or invited.
- * `?1` is the workspace id.
+ * Whether a workspace is in use, as far as the database knows: more than one member, or anything issued
+ * or invited. What it published or saved is in its files (`Store.hasFiles`). `?1` is the workspace id.
  */
 const WORKSPACE_USED = `((SELECT COUNT(*) FROM members WHERE workspace_id = ?1) > 1
-  OR EXISTS (SELECT 1 FROM components WHERE workspace_id = ?1)
-  OR EXISTS (SELECT 1 FROM workflows WHERE workspace_id = ?1)
   OR EXISTS (SELECT 1 FROM tokens WHERE workspace_id = ?1)
   OR EXISTS (SELECT 1 FROM invites WHERE workspace_id = ?1))`;
 
@@ -236,11 +355,23 @@ const isUniqueViolation = (error: unknown) => error instanceof Error && /UNIQUE 
 export class Store {
   private readonly listeners = new Set<(change: EnvironmentChange) => void>();
 
-  /** Without `quotas` (self-hosted), nothing is capped. */
+  private readonly quotas?: Quotas;
+  private readonly hosting?: StaticHosting;
+  private readonly viewRuntime?: string;
+
+  /**
+   * Accounts and access live in `db`; what's published and served lives in `files`. Without `quotas`
+   * (self-hosted) nothing is capped. With `hosting`, every line gets a public pointer views load.
+   */
   constructor(
     private readonly db: Database,
-    private readonly quotas?: Quotas,
-  ) {}
+    private readonly files: RegistryFiles,
+    options: { quotas?: Quotas; hosting?: StaticHosting; viewRuntime?: string } = {},
+  ) {
+    this.quotas = options.quotas;
+    this.hosting = options.hosting;
+    this.viewRuntime = options.viewRuntime;
+  }
 
   /** Refuses one more once the count from `sql` has reached the quota; `refusal` says why, given the limit. */
   private async withinQuota(quota: keyof Quotas, refusal: (max: number) => string, sql: string, ...params: unknown[]): Promise<void> {
@@ -254,24 +385,6 @@ export class Store {
   onChange(listener: (change: EnvironmentChange) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
-  }
-
-  /**
-   * Runs a change to what an environment serves together with its revision bump, in one batch, then
-   * tells listeners. Returns each statement's rows.
-   */
-  private async change(workspaceId: string, environment: string, statements: Statement[]): Promise<unknown[][]> {
-    const results = await this.db.batch([
-      ...statements,
-      statement(
-        "UPDATE environments SET revision = revision + 1 WHERE workspace_id = ? AND name = ? RETURNING revision",
-        workspaceId,
-        environment,
-      ),
-    ]);
-    const [bumped] = results.at(-1) as { revision: number }[];
-    if (bumped) for (const listener of this.listeners) listener({ workspaceId, environment, revision: bumped.revision });
-    return results;
   }
 
   // Workspaces and tokens
@@ -574,12 +687,11 @@ export class Store {
   }
 
   async environment(workspaceId: string, name: string): Promise<EnvironmentInfo | undefined> {
-    const row = await this.db.get<EnvironmentRow>(
-      `SELECT ${ENVIRONMENT_COLUMNS} FROM environments WHERE workspace_id = ? AND name = ?`,
-      workspaceId,
-      name,
-    );
-    return row && environmentInfo(row);
+    const [row, state] = await Promise.all([
+      this.db.get<EnvironmentRow>(`SELECT ${ENVIRONMENT_COLUMNS} FROM environments WHERE workspace_id = ? AND name = ?`, workspaceId, name),
+      this.served(workspaceId, name),
+    ]);
+    return row && environmentInfo(row, state);
   }
 
   /** The workspace's environments with their refresh settings, prod first. */
@@ -589,7 +701,8 @@ export class Store {
       workspaceId,
       DEFAULT_ENVIRONMENT,
     );
-    return rows.map(environmentInfo);
+    const states = await Promise.all(rows.map((row) => this.served(workspaceId, row.name)));
+    return rows.map((row, i) => environmentInfo(row, states[i]!));
   }
 
   /** Sets or clears (null) the URL app-mcp calls when what the environment serves changes. */
@@ -606,9 +719,9 @@ export class Store {
   /** Turns the built-in render_form and render_chart on or off in an environment's end-user MCP. */
   async setBuiltIns(workspaceId: string, name: string, enabled: boolean): Promise<void> {
     await this.requireEnvironment(workspaceId, name);
-    await this.change(workspaceId, name, [
-      statement("UPDATE environments SET built_ins = ? WHERE workspace_id = ? AND name = ?", enabled ? 1 : 0, workspaceId, name),
-    ]);
+    await this.edit(workspaceId, name, (state) => {
+      state.builtIns = enabled;
+    });
   }
 
   async setLastRefresh(workspaceId: string, name: string, result: LastRefresh): Promise<void> {
@@ -620,19 +733,22 @@ export class Store {
     );
   }
 
-  /** Deletes an environment with what it serves: its deployments, theme, instructions and workflows. */
+  /** Deletes an environment with what it serves: its catalog and the pointers of its lines. Published versions stay. */
   async deleteEnvironment(workspaceId: string, name: string): Promise<void> {
     if (name === DEFAULT_ENVIRONMENT) throw new RegistryError(400, `${DEFAULT_ENVIRONMENT} can't be deleted`);
     await this.requireEnvironment(workspaceId, name);
-    await this.db.batch([
-      statement(
-        "DELETE FROM deployments WHERE environment = ? AND component_id IN (SELECT id FROM components WHERE workspace_id = ?)",
-        name,
-        workspaceId,
-      ),
-      statement("DELETE FROM workflows WHERE workspace_id = ? AND environment = ?", workspaceId, name),
-      statement("DELETE FROM environments WHERE workspace_id = ? AND name = ?", workspaceId, name),
-    ]);
+    const state = await this.served(workspaceId, name);
+    await this.db.run("DELETE FROM environments WHERE workspace_id = ? AND name = ?", workspaceId, name);
+    await this.files.delete(environmentKey(workspaceId, name));
+    if (this.hosting)
+      for (const [component, { lines }] of Object.entries(state.components))
+        for (const line of Object.keys(lines)) await this.hosting.store.delete(pointerKey(workspaceId, name, component, Number(line)));
+    await this.hosting?.store.delete(pointerKey(workspaceId, name, VIEW_POINTER.name, VIEW_POINTER.line));
+  }
+
+  /** Whether the workspace published or saved anything. */
+  private async hasFiles(workspaceId: string): Promise<boolean> {
+    return (await this.files.list(`w/${workspaceId}/`)).length > 0;
   }
 
   // Members (people managing a workspace through the registry MCP)
@@ -793,7 +909,7 @@ export class Store {
   }
 
   /**
-   * Deletes a workspace nobody used: one member, nothing published, no workflows, tokens or invites. Each
+   * Deletes a workspace nobody used: one member, no tokens or invites (the caller checked its files). Each
    * statement re-checks, so a workspace someone starts using meanwhile stays.
    */
   private deleteIfUnused(workspaceId: string): Statement[] {
@@ -822,7 +938,8 @@ export class Store {
     // That personal workspace goes if it was their only one and they never used it.
     if (invite && email) {
       const previous = await this.listWorkspaces(user.id);
-      const unused = previous.length === 1 && previous[0]!.id !== invite.workspace_id ? previous[0]!.id : undefined;
+      const candidate = previous.length === 1 && previous[0]!.id !== invite.workspace_id ? previous[0]!.id : undefined;
+      const unused = candidate && !(await this.hasFiles(candidate)) ? candidate : undefined;
       await this.db.batch([
         this.memberStatement(invite.workspace_id, user.id, invite.role),
         statement("DELETE FROM invites WHERE workspace_id = ? AND email = ?", invite.workspace_id, email),
@@ -855,411 +972,359 @@ export class Store {
     return this.membership(user.id, workspace.id);
   }
 
+  // What an environment serves: one file, read whole and changed with a conditional write.
+
+  /** Everything the environment serves, every line of every component included. Empty until something is saved. */
+  async served(workspaceId: string, environment: string): Promise<EnvironmentFile> {
+    return (await readJson<EnvironmentFile>(this.files, environmentKey(workspaceId, environment))) ?? emptyEnvironment();
+  }
+
+  /**
+   * Changes what an environment serves and bumps its revision in the same write, then tells listeners.
+   * `mutate` edits the state in place; when it changes nothing, nothing is written.
+   */
+  private async edit<R>(workspaceId: string, environment: string, mutate: (state: EnvironmentFile) => R | Promise<R>): Promise<R> {
+    let revision: number | undefined;
+    const result = await update<EnvironmentFile, R>(this.files, environmentKey(workspaceId, environment), async (current) => {
+      const state = current ?? emptyEnvironment();
+      const before = JSON.stringify(state);
+      const result = await mutate(state);
+      if (JSON.stringify(state) === before) {
+        revision = undefined;
+        return { result };
+      }
+      revision = ++state.revision;
+      return { next: state, result };
+    });
+    if (revision !== undefined) for (const listener of this.listeners) listener({ workspaceId, environment, revision });
+    return result;
+  }
+
   // Workflows: per environment, live in that environment on save.
 
   async listWorkflows(workspaceId: string, environment: string): Promise<Workflow[]> {
-    const rows = await this.db.all<{ workflow: string }>(
-      "SELECT workflow FROM workflows WHERE workspace_id = ? AND environment = ? ORDER BY name",
-      workspaceId,
-      environment,
-    );
-    return rows.map((r) => JSON.parse(r.workflow) as Workflow);
+    return (await this.served(workspaceId, environment)).workflows;
   }
 
   async getWorkflow(workspaceId: string, environment: string, name: string): Promise<Workflow | undefined> {
-    const row = await this.db.get<{ workflow: string }>(
-      "SELECT workflow FROM workflows WHERE workspace_id = ? AND environment = ? AND name = ?",
-      workspaceId,
-      environment,
-      name,
-    );
-    return row ? (JSON.parse(row.workflow) as Workflow) : undefined;
+    return (await this.listWorkflows(workspaceId, environment)).find((w) => w.name === name);
   }
 
   /** Creates or replaces a workflow. Returns true when it replaced an existing one. */
   async saveWorkflow(workspaceId: string, environment: string, workflow: Workflow): Promise<boolean> {
     await this.requireEnvironment(workspaceId, environment);
-    const [workflows, instructions] = await Promise.all([
-      this.listWorkflows(workspaceId, environment),
-      this.getInstructions(workspaceId, environment),
-    ]);
-    const existed = workflows.some((w) => w.name === workflow.name);
-    if (!existed && this.quotas && workflows.length >= this.quotas.workflows)
-      throw new RegistryError(403, `Quota reached: an environment has at most ${this.quotas.workflows} workflows. Delete some first.`);
-    checkInstructions(instructions, [...workflows.filter((w) => w.name !== workflow.name), workflow]);
-    await this.change(workspaceId, environment, [
-      statement(
-        "INSERT INTO workflows (workspace_id, environment, name, workflow, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (workspace_id, environment, name) DO UPDATE SET workflow = excluded.workflow, updated_at = excluded.updated_at",
-        workspaceId,
-        environment,
-        workflow.name,
-        JSON.stringify(workflow),
-        now(),
-      ),
-    ]);
-    return existed;
+    return this.edit(workspaceId, environment, (state) => {
+      const others = state.workflows.filter((w) => w.name !== workflow.name);
+      const existed = others.length !== state.workflows.length;
+      if (!existed && this.quotas && others.length >= this.quotas.workflows)
+        throw new RegistryError(403, `Quota reached: an environment has at most ${this.quotas.workflows} workflows. Delete some first.`);
+      checkInstructions(state.instructions, [...others, workflow]);
+      state.workflows = [...others, workflow].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      return existed;
+    });
   }
 
   async deleteWorkflow(workspaceId: string, environment: string, name: string): Promise<void> {
-    if (!(await this.getWorkflow(workspaceId, environment, name)))
-      throw new RegistryError(404, `Workflow "${name}" not found in ${environment}`);
-    await this.change(workspaceId, environment, [
-      statement("DELETE FROM workflows WHERE workspace_id = ? AND environment = ? AND name = ?", workspaceId, environment, name),
-    ]);
+    await this.edit(workspaceId, environment, (state) => {
+      if (!state.workflows.some((w) => w.name === name)) throw new RegistryError(404, `Workflow "${name}" not found in ${environment}`);
+      state.workflows = state.workflows.filter((w) => w.name !== name);
+    });
   }
 
   // Theme: per environment.
 
   async getTheme(workspaceId: string, environment: string): Promise<Theme | null> {
-    const row = await this.db.get<{ theme: string | null }>(
-      "SELECT theme FROM environments WHERE workspace_id = ? AND name = ?",
-      workspaceId,
-      environment,
-    );
-    return row?.theme ? (JSON.parse(row.theme) as Theme) : null;
+    return (await this.served(workspaceId, environment)).theme;
   }
 
   async setTheme(workspaceId: string, environment: string, theme: Theme | null): Promise<void> {
     await this.requireEnvironment(workspaceId, environment);
-    await this.change(workspaceId, environment, [
-      statement(
-        "UPDATE environments SET theme = ? WHERE workspace_id = ? AND name = ?",
-        theme ? JSON.stringify(theme) : null,
-        workspaceId,
-        environment,
-      ),
-    ]);
+    await this.edit(workspaceId, environment, (state) => {
+      state.theme = theme;
+    });
   }
 
   // Instructions: per environment, what its MCP helps with. Hosts get them with the workflows added.
 
   async getInstructions(workspaceId: string, environment: string): Promise<string | null> {
-    const row = await this.db.get<{ instructions: string | null }>(
-      "SELECT instructions FROM environments WHERE workspace_id = ? AND name = ?",
-      workspaceId,
-      environment,
-    );
-    return row?.instructions ?? null;
+    return (await this.served(workspaceId, environment)).instructions;
   }
 
   /** Replaces the environment's instructions; null or blank clears them. */
   async setInstructions(workspaceId: string, environment: string, instructions: string | null): Promise<void> {
     await this.requireEnvironment(workspaceId, environment);
     const text = instructions?.trim() || null;
-    checkInstructions(text, await this.listWorkflows(workspaceId, environment));
-    await this.change(workspaceId, environment, [
-      statement("UPDATE environments SET instructions = ? WHERE workspace_id = ? AND name = ?", text, workspaceId, environment),
-    ]);
+    await this.edit(workspaceId, environment, (state) => {
+      checkInstructions(text, state.workflows);
+      state.instructions = text;
+    });
   }
 
-  // Components
+  // Components: an append-only log of versions per component; environments point each line at one of them.
 
-  /**
-   * Points an environment at a version and reports what changed. `create` holds the statements that
-   * insert a new version; they run in the same batch, so a new version is never left undeployed.
-   */
-  private async deploy(
-    workspaceId: string,
-    name: string,
-    environment: string,
-    version: { id: string; manifest: ComponentManifest },
-    result: Pick<PublishResult, "version" | "hash" | "created">,
-    create: Statement[] = [],
-  ): Promise<PublishResult> {
-    const current = await this.db.get<{ version_id: string; version: string; manifest: string }>(
-      `SELECT d.version_id, v.version, v.manifest FROM deployments d
-       JOIN components co ON co.id = d.component_id JOIN versions v ON v.id = d.version_id
-       WHERE co.workspace_id = ? AND co.name = ? AND d.environment = ?`,
-      workspaceId,
-      name,
-      environment,
-    );
-    // Breaking props only warn: which version an environment serves is the publisher's call.
-    const warnings = current
-      ? breakingChanges((JSON.parse(current.manifest) as ComponentManifest).props, version.manifest.props).map(
-          (issue) => `${issue} (${environment} served ${current.version})`,
-        )
-      : [];
-    // A re-run CI job points the environment at what it already serves: nothing changes.
-    if (current?.version_id !== version.id) {
-      await this.change(workspaceId, environment, [
-        ...create,
-        statement(
-          `INSERT INTO deployments (component_id, environment, version_id) SELECT id, ?, ? FROM components WHERE workspace_id = ? AND name = ?
-           ON CONFLICT (component_id, environment) DO UPDATE SET version_id = excluded.version_id`,
-          environment,
-          version.id,
-          workspaceId,
-          name,
-        ),
-      ]);
-    }
-    return { ...result, environment, environments: await this.deployedVersions(workspaceId, name), warnings };
+  private async log(workspaceId: string, name: string): Promise<LogRecord[]> {
+    return (await readJson<ComponentLog>(this.files, logKey(workspaceId, name)))?.records ?? [];
   }
 
-  private async deployedVersions(workspaceId: string, name: string): Promise<Record<string, string>> {
-    const rows = await this.db.all<{ environment: string; version: string }>(
-      `SELECT d.environment, v.version FROM deployments d
-       JOIN components co ON co.id = d.component_id JOIN versions v ON v.id = d.version_id
-       WHERE co.workspace_id = ? AND co.name = ? ORDER BY d.environment != ?, d.environment`,
-      workspaceId,
-      name,
-      DEFAULT_ENVIRONMENT,
-    );
-    return Object.fromEntries(rows.map((r) => [r.environment, r.version]));
+  private async componentNames(workspaceId: string): Promise<string[]> {
+    const prefix = `w/${workspaceId}/components/`;
+    return (await this.files.list(prefix)).map((key) => key.slice(prefix.length, -".json".length));
   }
 
-  private publishedVersion(workspaceId: string, name: string, version: string) {
-    return this.db.get<{ id: string; hash: string; manifest: string; source_hash: string | null }>(
-      "SELECT v.id, v.hash, v.manifest, v.source_hash FROM versions v JOIN components co ON co.id = v.component_id WHERE co.workspace_id = ? AND co.name = ? AND v.version = ?",
-      workspaceId,
-      name,
-      version,
-    );
+  /** Refuses a new version once the workspace is at its caps. */
+  private async publishQuotas(workspaceId: string, isNew: boolean): Promise<void> {
+    if (!this.quotas) return;
+    const names = await this.componentNames(workspaceId);
+    if (isNew && names.length >= this.quotas.components)
+      throw new RegistryError(403, `Quota reached: a workspace has at most ${this.quotas.components} components.`);
+    const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const logs = await Promise.all(names.map((other) => this.log(workspaceId, other)));
+    if (logs.flat().filter((record) => record.at > since).length >= this.quotas.versionsPerDay)
+      throw new RegistryError(
+        403,
+        `Quota reached: a workspace publishes at most ${this.quotas.versionsPerDay} new versions in 24 hours. Try again later.`,
+      );
   }
 
   /**
-   * Publishes an immutable version and points the environment at it, older versions included. Publishing
-   * the same version with the same bundle and manifest again only points the environment, so CI jobs can be re-run.
+   * Publishes a bundle and points the environment at it. The registry picks the version:
+   * - the same bundle and manifest as a published version: that version again, so CI jobs can be re-run;
+   * - compatible with the line the environment serves (else with the newest line): that line's next revision,
+   *   which every message rendered on the line then shows;
+   * - breaking (`lineBreaks`): revision 1 of a new line. Messages rendered on older lines stay on them.
+   *
+   * `line` publishes to that line whatever the change (a fix for an older line) and leaves the line new
+   * messages use alone; `newLine` opens a line whatever the change.
    */
   async publish(
     workspaceId: string,
-    manifest: PublishManifest,
-    html: string,
+    published: ComponentManifest,
+    page: string | undefined,
     environment: string = DEFAULT_ENVIRONMENT,
-    resourceMeta?: Record<string, unknown>,
-    sourceHash?: string,
-  ): Promise<PublishResult> {
-    if (manifest.version === undefined) {
-      await this.requireEnvironment(workspaceId, environment);
-      // A concurrent auto publish can take the patch this one picked: pick again against it.
-      for (let attempt = 0; ; attempt++) {
-        const version = await this.autoVersion(workspaceId, manifest, html, resourceMeta, sourceHash);
-        try {
-          return await this.publish(workspaceId, { ...manifest, version }, html, environment, resourceMeta, sourceHash);
-        } catch (error) {
-          if (!(error instanceof RegistryError && error.status === 409) || attempt >= 4) throw error;
-        }
-      }
-    }
-    return this.publishExact(workspaceId, ComponentManifest.parse(manifest), html, environment, resourceMeta, sourceHash);
-  }
-
-  /** The newest published version with this content, else the next patch after the newest version (0.1.0 for a new component). */
-  private async autoVersion(
-    workspaceId: string,
-    manifest: PublishManifest,
-    html: string,
-    resourceMeta?: Record<string, unknown>,
-    sourceHash?: string,
-  ): Promise<string> {
-    const hash = bundleHash(html, resourceMeta);
-    const rows = await this.db.all<{ version: string; hash: string; source_hash: string | null; manifest: string }>(
-      "SELECT v.version, v.hash, v.source_hash, v.manifest FROM versions v JOIN components co ON co.id = v.component_id WHERE co.workspace_id = ? AND co.name = ?",
-      workspaceId,
-      manifest.name,
-    );
-    rows.sort((a, b) => compareSemver(b.version, a.version));
-    const same = rows.find(
-      (row) =>
-        (sourceHash ? (row.source_hash ?? row.hash) === sourceHash : row.hash === hash) &&
-        row.manifest === JSON.stringify(ComponentManifest.parse({ ...manifest, version: row.version })),
-    );
-    if (same) return same.version;
-    const newest = rows[0]?.version;
-    if (!newest) return "0.1.0";
-    const [major, minor, patch] = parseSemver(newest);
-    return `${major}.${minor}.${patch + 1}`;
-  }
-
-  private async publishExact(
-    workspaceId: string,
-    manifest: ComponentManifest,
-    html: string,
-    environment: string,
-    resourceMeta?: Record<string, unknown>,
-    sourceHash?: string,
+    options: PublishOptions = {},
   ): Promise<PublishResult> {
     await this.requireEnvironment(workspaceId, environment);
-    const hash = bundleHash(html, resourceMeta);
-    const json = JSON.stringify(manifest);
+    // `part` names files next to the manifest on the publisher's disk: here they are asset keys, kept on the record.
+    const { part: _files, ...manifest } = published;
+    const { name } = manifest;
+    const files = options.part;
+    if (isTool(manifest) && page === undefined) throw new RegistryError(400, `${name} has its own tool, so it needs its HTML page`);
+    if (isPart(manifest) && !files) throw new RegistryError(400, `${name} is a part, so it needs its part module`);
+    if (isPart(manifest) && !(this.hosting && this.viewRuntime))
+      throw new RegistryError(400, "This registry can't serve parts: it has no static hosting for their files");
+    // What a re-publish is compared with: what was built, before scripts and styles move out.
+    const built = isPart(manifest) ? [page ?? "", files!.js, files!.css ?? ""].join("\0") : page!;
+    const sourceHash = sha256(built).slice(0, 16);
 
-    const same = await this.publishedVersion(workspaceId, manifest.name, manifest.version);
-    if (same) {
-      if ((sourceHash ? (same.source_hash ?? same.hash) !== sourceHash : same.hash !== hash) || same.manifest !== json) {
+    let html: string | undefined;
+    let resourceMeta: Record<string, unknown> | undefined;
+    if (isTool(manifest)) {
+      const resource = this.hosting ? await externalize(page!, this.hosting) : { html: page! };
+      if (new TextEncoder().encode(resource.html).byteLength > MAX_BUNDLE_BYTES)
         throw new RegistryError(
-          409,
-          `${manifest.name}@${manifest.version} already exists with different content; versions are immutable. To serve it here without rebuilding: app-mcp publish ${manifest.name}@${manifest.version} --env ${environment}`,
+          413,
+          this.hosting
+            ? `HTML shell exceeds ${MAX_BUNDLE_BYTES} bytes; move large inline markup into scripts or styles`
+            : `Bundle exceeds ${MAX_BUNDLE_BYTES} bytes`,
         );
-      }
-      return this.deploy(
-        workspaceId,
-        manifest.name,
-        environment,
-        { id: same.id, manifest },
-        { version: manifest.version, hash: same.hash, created: false },
-      );
+      html = resource.html;
+      resourceMeta = componentMetadata(manifest.csp, resource._meta);
     }
-
-    await this.withinQuota(
-      "versionsPerDay",
-      (max) => `a workspace publishes at most ${max} new versions in 24 hours. Try again later.`,
-      "SELECT COUNT(*) AS n FROM versions v JOIN components co ON co.id = v.component_id WHERE co.workspace_id = ? AND v.created_at > ?",
-      workspaceId,
-      new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
-    );
-    await this.withinQuota(
-      "components",
-      (max) => `a workspace has at most ${max} components.`,
-      "SELECT COUNT(*) AS n FROM components WHERE workspace_id = ? AND name != ?",
-      workspaceId,
-      manifest.name,
-    );
-
-    const versionId = randomUUID();
-    const createdAt = now();
-    try {
-      return await this.deploy(
-        workspaceId,
-        manifest.name,
-        environment,
-        { id: versionId, manifest },
-        { version: manifest.version, hash, created: true },
-        [
-          statement(
-            "INSERT INTO components (id, workspace_id, name, created_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
-            randomUUID(),
-            workspaceId,
-            manifest.name,
-            createdAt,
-          ),
-          statement(
-            "INSERT INTO versions (id, component_id, version, hash, manifest, html, resource_meta, source_hash, created_at) SELECT ?, id, ?, ?, ?, ?, ?, ?, ? FROM components WHERE workspace_id = ? AND name = ?",
-            versionId,
-            manifest.version,
-            hash,
-            json,
-            html,
-            resourceMeta ? JSON.stringify(resourceMeta) : null,
-            sourceHash ?? null,
-            createdAt,
-            workspaceId,
-            manifest.name,
-          ),
-        ],
-      );
-    } catch (error) {
-      // Another publish of this version got there first: answer as a re-run (or a conflict) against it.
-      if (isUniqueViolation(error) && (await this.publishedVersion(workspaceId, manifest.name, manifest.version))) {
-        return this.publishExact(workspaceId, manifest, html, environment, resourceMeta, sourceHash);
-      }
-      throw error;
+    let part: PartKeys | undefined;
+    if (isPart(manifest)) {
+      const css = files!.css === undefined ? undefined : await putPartFile(this.hosting!, files!.css, "css");
+      part = { js: await putPartFile(this.hosting!, files!.js, "js"), ...(css ? { css } : {}) };
     }
-  }
+    // A component that is only a part has no page: its hash is of its files.
+    const hash = html === undefined ? sha256(JSON.stringify(part)).slice(0, 16) : bundleHash(html, resourceMeta);
+    const json = JSON.stringify(manifest);
+    const serving = (await this.served(workspaceId, environment)).components[name]?.current ?? undefined;
 
-  /** Points an environment at a version that's already published: the same bundle, no rebuild. */
-  async deployVersion(workspaceId: string, name: string, version: string, environment: string): Promise<PublishResult> {
-    await this.requireEnvironment(workspaceId, environment);
-    const row = await this.publishedVersion(workspaceId, name, version);
-    if (!row) {
-      if (!(await this.db.get("SELECT 1 FROM components WHERE workspace_id = ? AND name = ?", workspaceId, name))) {
-        throw new RegistryError(404, `Component "${name}" not found`);
+    let created = false;
+    let opened = false;
+    let warnings: string[] = [];
+    const record = await update<ComponentLog, LogRecord>(this.files, logKey(workspaceId, name), async (log) => {
+      const records = log?.records ?? [];
+      const lineOf = (r: LogRecord) => parseVersion(r.version).line;
+      const newestOf = (line: number) => records.filter((r) => lineOf(r) === line).at(-1);
+      const newestLine = Math.max(0, ...records.map(lineOf));
+      created = opened = false;
+      warnings = [];
+      if (options.line !== undefined && !newestOf(options.line))
+        throw new RegistryError(404, `${name} has no line ${options.line}. Its newest line is ${newestLine || "not published yet"}.`);
+
+      if (!options.newLine) {
+        const same = [...records]
+          .reverse()
+          .find(
+            (r) =>
+              r.sourceHash === sourceHash &&
+              JSON.stringify(r.manifest) === json &&
+              (options.line === undefined || lineOf(r) === options.line),
+          );
+        if (same) return { result: same };
       }
-      throw new RegistryError(404, `${name}@${version} isn't published`);
-    }
-    return this.deploy(
-      workspaceId,
-      name,
-      environment,
-      { id: row.id, manifest: JSON.parse(row.manifest) as ComponentManifest },
-      { version, hash: row.hash, created: false },
-    );
+
+      let line: number | undefined;
+      if (options.newLine) line = newestLine + 1;
+      else if (options.line !== undefined) {
+        line = options.line;
+        warnings = lineBreaks(newestOf(line)!.manifest, manifest).map((issue) => `${issue} (published to line ${line} anyway)`);
+      } else {
+        // The line this environment serves first: a fix for it stays on it even after another environment moved on.
+        for (const candidate of new Set([serving, newestLine || undefined])) {
+          const newest = candidate === undefined ? undefined : newestOf(candidate);
+          if (!newest) continue;
+          const issues = lineBreaks(newest.manifest, manifest);
+          if (!issues.length) {
+            line = candidate;
+            break;
+          }
+          if (!warnings.length) warnings = issues.map((issue) => `${issue} (against ${newest.version})`);
+        }
+        if (line === undefined) line = newestLine + 1;
+        else warnings = [];
+      }
+      opened = newestLine > 0 && line > newestLine;
+      created = true;
+      await this.publishQuotas(workspaceId, records.length === 0);
+
+      const revision = (newestOf(line) ? parseVersion(newestOf(line)!.version).revision : 0) + 1;
+      const next: LogRecord = { version: `${line}.${revision}`, hash, sourceHash, manifest, ...(part ? { part } : {}), at: now() };
+      // The bundle is in place before the log names it, and the log before any environment points at it.
+      if (html !== undefined)
+        await this.files.put(bundleKey(workspaceId, hash), JSON.stringify({ html, ...(resourceMeta ? { _meta: resourceMeta } : {}) }));
+      return { next: { records: [...records, next] }, result: next };
+    });
+    return this.serve(workspaceId, name, environment, record, { created, opened, warnings, moveCurrent: options.line === undefined });
   }
 
   /**
-   * Stops serving a component in an environment. Its versions stay published, so it can be served again
-   * with `publish <name>@<version>`, and old messages keep rendering.
+   * Points a line of the environment at a version, then its public pointer. Publishing what the
+   * environment already serves changes nothing but still rewrites the pointer, so a publish whose last
+   * step failed is finished by running it again.
+   */
+  private async serve(
+    workspaceId: string,
+    name: string,
+    environment: string,
+    record: LogRecord,
+    result: { created: boolean; opened: boolean; warnings: string[]; moveCurrent: boolean },
+  ): Promise<PublishResult> {
+    const { line } = parseVersion(record.version);
+    await this.edit(workspaceId, environment, (state) => {
+      const entry = (state.components[name] ??= { current: null, lines: {} });
+      entry.lines[line] = {
+        version: record.version,
+        hash: record.hash,
+        manifest: record.manifest,
+        ...(record.part ? { part: record.part } : {}),
+      };
+      if (result.moveCurrent || entry.current === null) entry.current = line;
+    });
+    if (this.hosting && isTool(record.manifest)) {
+      const bundle = await this.resource(workspaceId, record.hash);
+      if (!bundle) throw new RegistryError(500, `The bundle of ${name}@${record.version} is missing`);
+      await writePointer(this.hosting, pointerKey(workspaceId, environment, name, line), bundle.html);
+    }
+    await this.pointView(workspaceId, environment);
+    return {
+      version: record.version,
+      line,
+      hash: record.hash,
+      created: result.created,
+      opened: result.opened,
+      environment,
+      environments: await this.servedVersions(workspaceId, name),
+      warnings: result.warnings,
+    };
+  }
+
+  /**
+   * Points the environment's `render_view` page at the parts it serves now. The page is one pointer, so
+   * every view, in new messages and old ones, loads the current parts within the pointer's max age.
+   */
+  private async pointView(workspaceId: string, environment: string): Promise<void> {
+    const hosting = this.hosting;
+    if (!hosting || !this.viewRuntime) return;
+    const parts = servedParts(await this.served(workspaceId, environment));
+    const key = pointerKey(workspaceId, environment, VIEW_POINTER.name, VIEW_POINTER.line);
+    if (!Object.keys(parts).length) return hosting.store.delete(key);
+    const { html } = viewDocument({
+      shared: assetURL(hosting, viewRuntimeKey(this.viewRuntime, "")),
+      parts: Object.fromEntries(
+        Object.entries(parts).map(([name, part]) => [
+          name,
+          { js: assetURL(hosting, part.js), ...(part.css ? { css: assetURL(hosting, part.css) } : {}) },
+        ]),
+      ),
+    });
+    await writePointer(hosting, key, html);
+  }
+
+  /** The version of the component each environment gives new messages, prod first. */
+  private async servedVersions(workspaceId: string, name: string): Promise<Record<string, string>> {
+    const environments = await this.listEnvironments(workspaceId);
+    const states = await Promise.all(environments.map((environment) => this.served(workspaceId, environment)));
+    const versions: Record<string, string> = {};
+    environments.forEach((environment, i) => {
+      const version = currentLine(states[i]!.components[name])?.version;
+      if (version) versions[environment] = version;
+    });
+    return versions;
+  }
+
+  /** Points an environment at a version that's already published: the same bundle, no rebuild. New messages use its line. */
+  async deployVersion(workspaceId: string, name: string, version: string, environment: string): Promise<PublishResult> {
+    await this.requireEnvironment(workspaceId, environment);
+    const records = await this.log(workspaceId, name);
+    if (!records.length) throw new RegistryError(404, `Component "${name}" not found`);
+    const record = records.find((r) => r.version === version);
+    if (!record) throw new RegistryError(404, `${name}@${version} isn't published`);
+    return this.serve(workspaceId, name, environment, record, { created: false, opened: false, warnings: [], moveCurrent: true });
+  }
+
+  /**
+   * Stops offering a component in an environment: its tool goes away. Its versions stay published, so
+   * `publish <name>@<version>` serves one again, and messages already rendered keep loading their line.
    */
   async removeComponent(workspaceId: string, name: string, environment: string): Promise<void> {
     await this.requireEnvironment(workspaceId, environment);
-    const served = await this.db.get(
-      "SELECT 1 FROM deployments d JOIN components co ON co.id = d.component_id WHERE co.workspace_id = ? AND co.name = ? AND d.environment = ?",
-      workspaceId,
-      name,
-      environment,
-    );
-    if (!served) throw new RegistryError(404, `${environment} doesn't serve "${name}"`);
-    await this.change(workspaceId, environment, [
-      statement(
-        "DELETE FROM deployments WHERE environment = ? AND component_id IN (SELECT id FROM components WHERE workspace_id = ? AND name = ?)",
-        environment,
-        workspaceId,
-        name,
-      ),
-    ]);
+    await this.edit(workspaceId, environment, (state) => {
+      const entry = state.components[name];
+      if (!entry || entry.current === null) throw new RegistryError(404, `${environment} doesn't serve "${name}"`);
+      entry.current = null;
+    });
+    await this.pointView(workspaceId, environment);
   }
 
   async listComponents(workspaceId: string): Promise<ComponentSummary[]> {
-    // Three queries for the whole workspace, not three per component: each one is a round trip on D1.
-    const [components, versions, deployments] = await Promise.all([
-      this.db.all<{ id: string; name: string }>("SELECT id, name FROM components WHERE workspace_id = ? ORDER BY name", workspaceId),
-      this.db.all<{ component_id: string; version: string }>(
-        "SELECT v.component_id, v.version FROM versions v JOIN components co ON co.id = v.component_id WHERE co.workspace_id = ?",
-        workspaceId,
-      ),
-      this.db.all<{ component_id: string; environment: string; version: string }>(
-        `SELECT d.component_id, d.environment, v.version FROM deployments d
-         JOIN components co ON co.id = d.component_id JOIN versions v ON v.id = d.version_id
-         WHERE co.workspace_id = ? ORDER BY d.environment != ?, d.environment`,
-        workspaceId,
-        DEFAULT_ENVIRONMENT,
-      ),
+    const [names, environments] = await Promise.all([this.componentNames(workspaceId), this.listEnvironments(workspaceId)]);
+    const [logs, states] = await Promise.all([
+      Promise.all(names.map((name) => this.log(workspaceId, name))),
+      Promise.all(environments.map((environment) => this.served(workspaceId, environment))),
     ]);
-    return components.map(({ id, name }) => ({
-      name,
-      environments: Object.fromEntries(deployments.filter((d) => d.component_id === id).map((d) => [d.environment, d.version])),
-      versions: versions
-        .filter((v) => v.component_id === id)
-        .map((v) => v.version)
-        .sort((a, b) => compareSemver(b, a)),
-    }));
+    return names.map((name, i) => {
+      const serving: Record<string, string> = {};
+      environments.forEach((environment, e) => {
+        const version = currentLine(states[e]!.components[name])?.version;
+        if (version) serving[environment] = version;
+      });
+      return {
+        name,
+        environments: serving,
+        versions: logs[i]!.map((r) => r.version).sort((a, b) => compareVersions(b, a)),
+      };
+    });
   }
 
   async catalog(workspaceId: string, environment: string): Promise<Catalog> {
-    const [rows, theme, instructions, workflows, settings] = await Promise.all([
-      this.db.all<{ name: string; version: string; hash: string; manifest: string }>(
-        `SELECT co.name, v.version, v.hash, v.manifest FROM deployments d
-         JOIN components co ON co.id = d.component_id
-         JOIN versions v ON v.id = d.version_id
-         WHERE co.workspace_id = ? AND d.environment = ? ORDER BY co.name`,
-        workspaceId,
-        environment,
-      ),
-      this.getTheme(workspaceId, environment),
-      this.getInstructions(workspaceId, environment),
-      this.listWorkflows(workspaceId, environment),
-      this.environment(workspaceId, environment),
-    ]);
-    const components: CatalogComponent[] = rows.map((r) => ({
-      name: r.name,
-      version: r.version,
-      hash: r.hash,
-      manifest: JSON.parse(r.manifest),
-    }));
-    return { environment, theme, components, instructions, workflows, builtIns: settings?.builtIns ?? true };
+    return toCatalog(environment, await this.served(workspaceId, environment));
   }
 
-  async bundle(workspaceId: string, hash: string): Promise<string | undefined> {
-    return (await this.resource(workspaceId, hash))?.html;
-  }
-
-  /** Bundles are looked up within the caller's workspace only: no cross-tenant sharing by hash. */
+  /** A bundle by content hash. Looked up within the caller's workspace only: no cross-tenant sharing by hash. */
   async resource(workspaceId: string, hash: string): Promise<UiDocument | undefined> {
-    const row = await this.db.get<{ html: string; resource_meta: string | null }>(
-      "SELECT v.html, v.resource_meta FROM versions v JOIN components co ON co.id = v.component_id WHERE co.workspace_id = ? AND v.hash = ? LIMIT 1",
-      workspaceId,
-      hash,
-    );
-    return row ? { html: row.html, ...(row.resource_meta ? { _meta: JSON.parse(row.resource_meta) } : {}) } : undefined;
+    if (!/^[a-f0-9]{16}$/.test(hash)) return undefined;
+    return readJson<UiDocument>(this.files, bundleKey(workspaceId, hash));
   }
 }

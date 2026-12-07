@@ -1,26 +1,11 @@
-import { SEMVER } from "@app-mcp/format";
-
-export function parseSemver(version: string): [number, number, number] {
-  const match = SEMVER.exec(version);
-  if (!match) throw new Error(`Invalid version "${version}"`);
-  return [Number(match[1]), Number(match[2]), Number(match[3])];
-}
-
-export function compareSemver(a: string, b: string): number {
-  const [x, y] = [parseSemver(a), parseSemver(b)];
-  for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i]! - y[i]!;
-  return 0;
-}
+import type { ComponentManifest } from "@app-mcp/format";
 
 interface ObjectSchema {
   properties?: Record<string, unknown>;
   required?: string[];
 }
 
-/**
- * Props changes that break existing callers (the model, pinned consumers):
- * a removed property, or a newly required one. These need a major version bump.
- */
+/** Props changes that break existing callers (the model, messages already rendered): a removed property, or a newly required one. */
 export function breakingChanges(previous: ObjectSchema, next: ObjectSchema): string[] {
   const issues: string[] = [];
   const prevProps = Object.keys(previous.properties ?? {});
@@ -28,5 +13,20 @@ export function breakingChanges(previous: ObjectSchema, next: ObjectSchema): str
   for (const name of prevProps) if (!nextProps.has(name)) issues.push(`removed prop "${name}"`);
   const prevRequired = new Set(previous.required ?? []);
   for (const name of next.required ?? []) if (!prevRequired.has(name)) issues.push(`newly required prop "${name}"`);
+  return issues;
+}
+
+/**
+ * Why a build can't join a line, whose revisions every message rendered on it follows:
+ * - a breaking props change: old messages replay props the new build no longer takes;
+ * - a new allowed domain: hosts get those with the line's document and may keep them, so the new build
+ *   would be blocked from reaching it.
+ */
+export function lineBreaks(previous: ComponentManifest, next: ComponentManifest): string[] {
+  const issues = breakingChanges(previous.props as ObjectSchema, next.props as ObjectSchema);
+  for (const key of ["resourceDomains", "connectDomains"] as const) {
+    const allowed = new Set(previous.csp?.[key] ?? []);
+    for (const origin of next.csp?.[key] ?? []) if (!allowed.has(origin)) issues.push(`new allowed domain ${origin}`);
+  }
   return issues;
 }

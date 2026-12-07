@@ -6,7 +6,6 @@ import { fieldsOf, partials, starterProps } from "./props.js";
 const schema = toManifest(
   defineComponent({
     name: "pay_range",
-    version: "1.0.0",
     description: "Pay band.",
     props: z.object({
       roleTitle: z.string().describe("Role shown above the band."),

@@ -229,6 +229,95 @@ importers:
         specifier: ^8.3.5
         version: 8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1)
 
+  examples/parts/accordion:
+    dependencies:
+      '@app-mcp/kit':
+        specifier: workspace:*
+        version: link:../../../packages/kit
+      react:
+        specifier: ^19.3.0
+        version: 19.3.1
+      react-dom:
+        specifier: ^19.3.0
+        version: 19.3.1(react@19.3.1)
+    devDependencies:
+      '@app-mcp/cli':
+        specifier: workspace:*
+        version: link:../../../packages/cli
+      '@types/react':
+        specifier: ^19.3.0
+        version: 19.3.0
+      '@types/react-dom':
+        specifier: ^19.2.0
+        version: 19.3.0(@types/react@19.3.0)
+      vite:
+        specifier: ^8.3.5
+        version: 8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1)
+
+  examples/parts/columns:
+    dependencies:
+      '@app-mcp/kit':
+        specifier: workspace:*
+        version: link:../../../packages/kit
+    devDependencies:
+      '@app-mcp/cli':
+        specifier: workspace:*
+        version: link:../../../packages/cli
+      vite:
+        specifier: ^8.3.5
+        version: 8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1)
+
+  examples/parts/header:
+    dependencies:
+      '@app-mcp/kit':
+        specifier: workspace:*
+        version: link:../../../packages/kit
+    devDependencies:
+      '@app-mcp/cli':
+        specifier: workspace:*
+        version: link:../../../packages/cli
+      vite:
+        specifier: ^8.3.5
+        version: 8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1)
+
+  examples/parts/key_values:
+    dependencies:
+      '@app-mcp/kit':
+        specifier: workspace:*
+        version: link:../../../packages/kit
+    devDependencies:
+      '@app-mcp/cli':
+        specifier: workspace:*
+        version: link:../../../packages/cli
+      vite:
+        specifier: ^8.3.5
+        version: 8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1)
+
+  examples/parts/stat:
+    dependencies:
+      '@app-mcp/kit':
+        specifier: workspace:*
+        version: link:../../../packages/kit
+      react:
+        specifier: ^19.3.0
+        version: 19.3.1
+      react-dom:
+        specifier: ^19.3.0
+        version: 19.3.1(react@19.3.1)
+    devDependencies:
+      '@app-mcp/cli':
+        specifier: workspace:*
+        version: link:../../../packages/cli
+      '@types/react':
+        specifier: ^19.3.0
+        version: 19.3.0
+      '@types/react-dom':
+        specifier: ^19.2.0
+        version: 19.3.0(@types/react@19.3.0)
+      vite:
+        specifier: ^8.3.5
+        version: 8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1)
+
   examples/rating:
     dependencies:
       '@app-mcp/kit':
@@ -357,9 +446,6 @@ importers:
       '@modelcontextprotocol/ext-apps':
         specifier: ^2.0.3
         version: 2.0.3(@modelcontextprotocol/client@2.3.1)(@modelcontextprotocol/core@2.3.1)(@modelcontextprotocol/server@2.3.1)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)(zod@4.6.7)
-      react:
-        specifier: '>=18'
-        version: 19.3.1
       vite-plugin-singlefile:
         specifier: ^2.3.4
         version: 2.3.4(vite@8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1))
@@ -376,6 +462,15 @@ importers:
       '@types/react':
         specifier: ^19.3.0
         version: 19.3.0
+      '@types/react-dom':
+        specifier: ^19.2.0
+        version: 19.3.0(@types/react@19.3.0)
+      react:
+        specifier: ^19.3.0
+        version: 19.3.1
+      react-dom:
+        specifier: ^19.3.0
+        version: 19.3.1(react@19.3.1)
       vite:
         specifier: ^8.3.5
         version: 8.3.5(@types/node@24.19.2)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1)
@@ -388,6 +483,9 @@ importers:
       '@app-mcp/format':
         specifier: workspace:^
         version: link:../format
+      '@app-mcp/kit':
+        specifier: workspace:^
+        version: link:../kit
       '@app-mcp/ui':
         specifier: workspace:^
         version: link:../ui

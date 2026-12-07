@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { Theme } from "./theme.js";
+import { PartFiles, Surface } from "./view.js";
 import type { Workflow } from "./workflow.js";
 
 /** Every workspace has it, and the end-user MCP serves it at `/w/<workspace>/mcp`. Admins add the others. */
@@ -28,10 +29,27 @@ export function slugify(name: string): string {
     .replace(/^-+|-+$/g, "");
 }
 
-/** Built-in components own render_form / render_chart. */
-export const RESERVED_NAMES = ["form", "chart"];
+/** Built-in components own render_form / render_chart; render_view composes parts. */
+export const RESERVED_NAMES = ["form", "chart", "view"];
 
-export const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+/**
+ * A published version, `<line>.<revision>`: `3.14` is the 14th revision of line 3. The registry assigns
+ * it. Revisions of a line are compatible with each other, so everything rendered on a line follows its
+ * newest revision; a breaking change opens the next line.
+ */
+export const VERSION = /^([1-9]\d*)\.([1-9]\d*)$/;
+
+export function parseVersion(version: string): { line: number; revision: number } {
+  const match = VERSION.exec(version);
+  if (!match) throw new Error(`Invalid version "${version}"`);
+  return { line: Number(match[1]), revision: Number(match[2]) };
+}
+
+/** Orders versions by line, then revision. */
+export function compareVersions(a: string, b: string): number {
+  const [x, y] = [parseVersion(a), parseVersion(b)];
+  return x.line - y.line || x.revision - y.revision;
+}
 
 /** Exact external HTTP(S) origins required by a view. */
 const Origin = z.url({ protocol: /^https?$/ }).regex(/^https?:\/\/[^/?#@*]+$/, "Use an exact origin");
@@ -57,7 +75,6 @@ export const ComponentManifest = z.object({
     .string()
     .regex(/^[a-z][a-z0-9_]{1,40}$/, "lowercase letters, digits and _; becomes the tool render_<name>")
     .refine((name) => !RESERVED_NAMES.includes(name), "reserved for a built-in component"),
-  version: z.string().regex(SEMVER, "x.y.z"),
   title: z.string().optional(),
   description: z.string().min(1).describe("Tool description the model reads to decide when to use the component."),
   props: z
@@ -65,6 +82,13 @@ export const ComponentManifest = z.object({
     .describe("JSON Schema (type: object) of the props the model passes. Becomes the tool's input schema."),
   csp: ComponentCsp.optional(),
   tools: z.array(z.string()).default([]).describe("Tools on the host MCP server the component calls."),
+  surfaces: z
+    .array(Surface)
+    .min(1)
+    .optional()
+    .describe('Where it appears: "tool" is its own render_<name> tool, "part" lets render_view place it. Default ["tool"].'),
+  children: z.boolean().optional().describe("As a part, whether it takes child parts (it renders a <slot> for each)."),
+  part: PartFiles.optional().describe("The part's module and styles, relative to the manifest (set by @app-mcp/kit)."),
   contract: z
     .number()
     .int()
@@ -74,20 +98,19 @@ export const ComponentManifest = z.object({
 });
 export type ComponentManifest = z.infer<typeof ComponentManifest>;
 
-/**
- * What a publisher sends. Without `version` the registry assigns one: the published version whose bundle
- * and manifest match, else the next patch after the newest. Versions stay immutable either way.
- */
-export const PublishManifest = ComponentManifest.extend({ version: ComponentManifest.shape.version.optional() });
-export type PublishManifest = z.infer<typeof PublishManifest>;
-
-/** The version a component without one shows as when served locally (`app-mcp dev`). */
-export const LOCAL_VERSION = "0.0.0";
+/** The version a component shows as when served from files (`app-mcp serve`, `app-mcp dev`): nothing was published. */
+export const LOCAL_VERSION = "local";
 
 export interface CatalogComponent {
   name: string;
+  /** `<line>.<revision>` from the registry, or `LOCAL_VERSION`. */
   version: string;
-  /** Content hash of the bundle; part of its `ui://app-mcp/c/<name>/<hash>` URI. */
+  /**
+   * Last part of its `ui://app-mcp/c/<name>/<ref>` URI. The registry uses the line, so messages follow
+   * the line's newest revision; `app-mcp serve` uses the content hash, so a rebuild is a new URI.
+   */
+  ref: string;
+  /** Content hash of the bundle. */
   hash: string;
   manifest: ComponentManifest;
 }

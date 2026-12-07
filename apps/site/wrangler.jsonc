@@ -1,4 +1,4 @@
-// An assets-only Worker: no script runs, Cloudflare serves dist/ (LANDING-DEPLOY-PLAN.md).
+// An assets-only Worker: no script runs, Cloudflare serves dist/.
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "app-mcp-site",

@@ -8,10 +8,9 @@ import { z } from "zod";
 import { connectAppMcp, mountAppMcp, type AppMcpClient } from "./index.js";
 
 const html = (label: string) => `<!doctype html><html><body>${label}</body></html>`;
-const rating = (version: string) => ({
+const rating = (description = "Ask the user to rate something.") => ({
   name: "rating",
-  version,
-  description: "Ask the user to rate something.",
+  description,
   props: { type: "object", properties: { question: { type: "string" } }, required: ["question"] },
   tools: ["save_rating"],
 });
@@ -67,8 +66,8 @@ beforeAll(async () => {
   acme = await store.createWorkspace("Acme");
   await store.createEnvironment(acme, "staging");
   token = await store.createToken(acme, "server", "acme-mcp");
-  await store.publish(acme, rating("1.0.0"), html("rating v1"));
-  await store.publish(acme, rating("1.1.0"), html("rating v1.1"), "staging");
+  await store.publish(acme, rating(), html("rating v1"));
+  await store.publish(acme, rating("Ask the user to rate something, with a comment."), html("rating v1.1"), "staging");
   await store.setTheme(acme, "prod", { light: { primary: "#16a34a" } });
   await store.saveWorkflow(acme, "prod", {
     name: "add_item",
@@ -132,19 +131,17 @@ describe("mountAppMcp", () => {
     const { client, handle } = await companyServer(appMcp, true);
     const notified = vi.fn();
     client.setNotificationHandler("notifications/tools/list_changed", notified);
-    const before = await resourceUri(client, "render_rating");
+    const uri = await resourceUri(client, "render_rating");
 
-    await store.deployVersion(acme, "rating", "1.1.0", "prod");
+    // 1.2 is a revision of the same line: its description changes the tool, its URI stays.
+    await store.deployVersion(acme, "rating", "1.2", "prod");
     await appMcp.refresh();
     await vi.waitFor(() => expect(notified).toHaveBeenCalled());
-    const after = await resourceUri(client, "render_rating");
-    expect(after).not.toBe(before);
+    expect(await resourceUri(client, "render_rating")).toBe(uri);
+    // The line's URI now reads the new revision, for messages rendered before it too.
     expect(await resourceText(client, "render_rating")).toBe(html("rating v1.1"));
-
-    // An old message still renders: the earlier version is read from app-mcp by its hash.
-    expect(((await client.readResource({ uri: before })).contents[0] as { text?: string }).text).toBe(html("rating v1"));
     handle.close();
-    await store.publish(acme, rating("1.0.0"), html("rating v1"));
+    await store.deployVersion(acme, "rating", "1.1", "prod");
   });
 
   it("returns a clear error when app-mcp is unreachable", async () => {
@@ -179,16 +176,28 @@ describe("mountAppMcp", () => {
     expect((await client.listTools()).tools.map((t) => t.name)).toEqual(["search_customers"]);
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("could not list app-mcp's tools"));
   });
-  it("preserves resource CSP through the adapter for current and historical versions", async () => {
+  it("preserves resource CSP through the adapter, for the current line and older ones", async () => {
     const meta = { ui: { csp: { resourceDomains: ["https://assets.app-mcp.com"] } } };
-    const first = await store.publish(acme, { ...rating("1.0.0"), name: "static_csp" }, html("static old"), "prod", meta);
-    await store.publish(acme, { ...rating("1.1.0"), name: "static_csp" }, html("static new"), "prod", meta);
+    const component = { ...rating(), name: "static_csp", csp: meta.ui.csp };
+    await store.publish(acme, component, html("static old"));
+    // A breaking change: new messages get line 2, old ones keep reading line 1.
+    const published = await store.publish(acme, { ...component, props: { type: "object", properties: {} } }, html("static new"));
+    expect(published.version).toBe("2.1");
     const appMcp = connect();
     const { client, handle } = await companyServer(appMcp);
     try {
       const uri = await resourceUri(client, "render_static_csp");
-      expect((await client.readResource({ uri })).contents[0]!._meta).toEqual(meta);
-      expect((await client.readResource({ uri: `ui://app-mcp/c/static_csp/${first.hash}` })).contents[0]!._meta).toEqual(meta);
+      expect(uri).toBe("ui://app-mcp/c/static_csp/2");
+      expect((await client.readResource({ uri })).contents[0]).toMatchObject({ text: html("static new"), _meta: meta });
+      expect((await client.readResource({ uri: "ui://app-mcp/c/static_csp/1" })).contents[0]).toMatchObject({
+        text: html("static old"),
+        _meta: meta,
+      });
+
+      // A compatible build changes no tool, only what the line's URI reads: the copy kept here follows it.
+      await store.publish(acme, { ...component, props: { type: "object", properties: {} } }, html("static newer"));
+      await appMcp.refresh();
+      expect((await client.readResource({ uri })).contents[0]).toMatchObject({ text: html("static newer") });
     } finally {
       handle.close();
       await client.close();

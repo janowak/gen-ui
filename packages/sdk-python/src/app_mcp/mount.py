@@ -206,10 +206,10 @@ def mount_app_mcp(
 
         server.add_resource(FunctionResource(uri=uri, name=uri, mime_type=mime_type or RESOURCE_MIME_TYPE, fn=load, meta=cached.contents[0].meta if cached and cached.contents else None))
 
-    # Earlier component versions, for old messages the host renders again: read from app_mcp.
-    @server.resource("ui://app-mcp/c/{name}/{digest}", name="app-mcp component version", mime_type=RESOURCE_MIME_TYPE)
-    async def component_version(name: str, digest: str) -> str:
-        return await read(f"ui://app-mcp/c/{name}/{digest}")
+    # Older lines of components, for old messages the host renders again: read from app_mcp.
+    @server.resource("ui://app-mcp/c/{name}/{ref}", name="app-mcp component version", mime_type=RESOURCE_MIME_TYPE)
+    async def component_version(name: str, ref: str) -> str:
+        return await read(f"ui://app-mcp/c/{name}/{ref}")
 
     def sync() -> tuple[bool, bool]:
         """Returns whether tools and prompts changed."""

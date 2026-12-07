@@ -4,7 +4,16 @@ import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { Branding, DEFAULT_ENVIRONMENT, EnvironmentName, MAX_ENVIRONMENT_INSTRUCTIONS, Theme, type Workflow } from "@app-mcp/format";
+import {
+  Branding,
+  DEFAULT_ENVIRONMENT,
+  EnvironmentName,
+  isPart,
+  isTool,
+  MAX_ENVIRONMENT_INSTRUCTIONS,
+  Theme,
+  type Workflow,
+} from "@app-mcp/format";
 import { readComponentDir, readWorkflowDir, readWorkflowFile, type ComponentDir, type WorkflowFile } from "@app-mcp/runtime/local";
 import type { ServeOptions } from "@app-mcp/runtime/serve";
 import { credentialsFile, readCredential, removeCredential, saveCredential } from "./credentials.js";
@@ -28,6 +37,7 @@ Commands:
   serve [dirs...]                   A local app-mcp MCP with these components and their workflows (default .
                                     if it is one); no registry, account or token. See "serve options" below
   publish [dir]                     Publish the component and workflows in dir (default .)           publish
+          [--line n | --new-line]   To an older line (a fix for its messages), or open a new line
   publish <name>@<version>          Serve an already published version in an environment, no rebuild  publish
   remove <name>                     Stop serving a component in an environment; versions stay       publish
   list                              Components and the version each environment serves
@@ -56,9 +66,14 @@ reaches every workspace you're in, with your role in each (admins do everything,
 and servers use workspace tokens instead: server reads (SDK); publish publishes to any environment,
 or with --env only to those (CI); admin does everything.
 
-An environment serves exactly what was last published to it, so publishing an older version
-moves it back. Re-publishing the same version with the same bundle is a no-op, so CI jobs can be
-re-run. A version never changes: to serve it in another environment, publish <name>@<version>.
+The registry versions components as <line>.<revision>, like 3.14. A compatible publish is the next
+revision of its line, and every message already rendered on that line shows it within a minute. A
+breaking change (a removed or newly required prop, a new allowed domain) opens the next line:
+new messages use it, older messages stay on their line. --new-line opens one for a break the
+registry can't see; --line <n> publishes a fix to an older line.
+An environment serves exactly what was last published to it. Re-publishing the same bundle is a
+no-op, so CI jobs can be re-run. To serve a published version elsewhere, or to go back to one,
+publish <name>@<version>.
 
 Serve options:
   --theme <file.json>   Theme              --instructions <file.md>  MCP instructions
@@ -87,6 +102,8 @@ const { values, positionals } = parseArgs({
     token: { type: "string" },
     workspace: { type: "string" },
     env: { type: "string" },
+    line: { type: "string" },
+    "new-line": { type: "boolean" },
     clear: { type: "boolean" },
     "refresh-url": { type: "string" },
     "built-ins": { type: "string" },
@@ -173,8 +190,10 @@ function environment(): string {
 
 interface Published {
   version: string;
+  line: number;
   hash: string;
   created: boolean;
+  opened: boolean;
   environment: string;
   environments: Record<string, string>;
   warnings: string[];
@@ -184,7 +203,13 @@ function printPublished(result: Published, what: string) {
   const pointers = Object.entries(result.environments)
     .map(([env, version]) => `${env}=${version}`)
     .join(" ");
-  const lines = [`${what}. Now ${pointers}`, ...result.warnings.map((w) => `warning: breaking props change: ${w}`)];
+  const lines = [`${what}. Now ${pointers}`];
+  if (result.opened)
+    lines.push(
+      `Opened line ${result.line}: new messages use it, messages rendered on older lines stay on them.`,
+      ...result.warnings.map((w) => `  breaking: ${w}`),
+    );
+  else lines.push(...result.warnings.map((w) => `warning: breaking change: ${w}`));
   print(result, lines.join("\n"));
 }
 
@@ -208,8 +233,8 @@ function describeEnvironment(e: Environment): string {
   return `${line}\n  refresh ${e.refreshUrl}  ${outcome}`;
 }
 
-/** `rating@1.2.0`: a version that's already published. */
-const REF = /^([a-z][a-z0-9_]{1,40})@(\d+\.\d+\.\d+)$/;
+/** `rating@3.14`: a version that's already published, as <line>.<revision>. */
+const REF = /^([a-z][a-z0-9_]{1,40})@([1-9]\d*\.[1-9]\d*)$/;
 
 async function deploy(name: string, version: string) {
   const env = environment();
@@ -230,9 +255,19 @@ async function publish(target: string) {
   for (const file of workflows) await publishWorkflow(file, env);
 }
 
-async function publishComponent({ manifest, html }: ComponentDir, env: string) {
+async function publishComponent({ manifest, html, part }: ComponentDir, env: string) {
   const { name } = manifest;
-  const result = await api<Published>("POST", "/v1/components", { manifest, html, environment: env });
+  if (values.line !== undefined && values["new-line"]) fail("pass --line or --new-line, not both");
+  const line = values.line === undefined ? undefined : Number(values.line);
+  if (line !== undefined && !(Number.isInteger(line) && line >= 1)) fail(`--line must be a line number, like 3 (got "${values.line}")`);
+  const result = await api<Published>("POST", "/v1/components", {
+    manifest,
+    ...(html !== undefined ? { html } : {}),
+    ...(part ? { part: { js: part.js, ...(part.css !== undefined ? { css: part.css } : {}) } } : {}),
+    environment: env,
+    ...(line !== undefined ? { line } : {}),
+    ...(values["new-line"] ? { newLine: true } : {}),
+  });
   const what = result.created
     ? `Published ${name}@${result.version} to ${env}`
     : `${name}@${result.version} was already published with this bundle; ${env} serves it`;
@@ -329,9 +364,10 @@ async function serve(dirs: string[]) {
     log,
   }).catch((error: Error) => fail(error.message));
 
-  const tools = served.catalog
-    .components()
-    .map((c) => `render_${c.manifest.name}${suffix ? `_${suffix}` : ""} (${c.manifest.name}@${c.manifest.version ?? "auto"})`);
+  const components = served.catalog.components();
+  const tools = components.filter((c) => isTool(c.manifest)).map((c) => `render_${c.manifest.name}${suffix ? `_${suffix}` : ""}`);
+  const parts = components.filter((c) => isPart(c.manifest)).map((c) => c.manifest.name);
+  if (parts.length && served.url) tools.push(`render_view${suffix ? `_${suffix}` : ""} (parts: ${parts.join(", ")})`);
   const workflows = (await served.catalog.snapshot(suffix ?? DEFAULT_ENVIRONMENT))?.catalog.workflows ?? [];
   const lines = [`serving render_form, render_chart${tools.length ? `, ${tools.join(", ")}` : ""}`];
   if (workflows.length) lines.push(`workflows: ${workflows.map(describeWorkflow).join(", ")}`);
@@ -532,7 +568,9 @@ AGENTS.md in it tells an AI coding agent how to work on the component.`);
       );
     } else if (action === "rm") {
       await api("DELETE", `/v1/environments/${name ?? fail("usage: app-mcp env rm <name>")}`);
-      console.log(`Deleted ${name} with what it served: versions, theme, instructions and workflows.`);
+      console.log(
+        `Deleted ${name} with what it served: its components' lines, theme, instructions and workflows. Published versions stay.`,
+      );
     } else fail("usage: app-mcp env list | add <name> | rm <name> | set <name> [--refresh-url <url>] [--built-ins on|off]");
     break;
   }

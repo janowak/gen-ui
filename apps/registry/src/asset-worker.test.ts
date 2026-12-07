@@ -62,3 +62,31 @@ it("serves deployed built-ins with a configurable URL and does not cache misses"
   expect(missing.status).toBe(404);
   expect(ctx.waitUntil).toHaveBeenCalledTimes(1);
 });
+
+it("serves a line's pointer for a minute, and never the registry's own files in the same bucket", async () => {
+  const pointer = "p/0b9f3c52-8a51-4c0e-9a57-1f2f4a6f0c11/prod/rating/3.js";
+  const body = new TextEncoder().encode("document.open();");
+  const get = vi.fn(async (asked: string) =>
+    asked === pointer ? { arrayBuffer: async () => body.buffer, httpMetadata: { contentType: "text/javascript; charset=utf-8" } } : null,
+  );
+  const staticAssets = vi.fn(async () => new Response("built in"));
+  const env = { ASSET_BUCKET: { get }, STATIC_ASSETS: { fetch: staticAssets } };
+  const ctx = { waitUntil: vi.fn() };
+  const response = await worker.fetch(new Request(`https://assets.app-mcp.com/assets/${pointer}`), env, ctx);
+  expect(await response.text()).toBe("document.open();");
+  expect(response.headers.get("cache-control")).toBe("public, max-age=60");
+  expect(response.headers.get("access-control-allow-origin")).toBe("*");
+
+  // A pointer that isn't in the bucket is missing: built-in assets are never served in its place.
+  const missing = "p/0b9f3c52-8a51-4c0e-9a57-1f2f4a6f0c11/prod/rating/4.js";
+  expect((await worker.fetch(new Request(`https://assets.app-mcp.com/assets/${missing}`), env, ctx)).status).toBe(404);
+  expect(staticAssets).not.toHaveBeenCalled();
+
+  for (const path of [
+    "/assets/registry/w/a/environments/prod.json",
+    "/assets/p/a/prod/rating/3.js",
+    "/registry/w/a/environments/prod.json",
+  ])
+    expect((await worker.fetch(new Request(`https://assets.app-mcp.com${path}`), env, ctx)).status).toBe(404);
+  expect(get).toHaveBeenCalledTimes(2);
+});

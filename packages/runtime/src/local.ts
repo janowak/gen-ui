@@ -1,8 +1,10 @@
 import { readdir, readFile } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
 import {
+  isPart,
+  isTool,
   LOCAL_VERSION,
-  PublishManifest,
+  ComponentManifest,
   MAX_PUBLISH_BYTES,
   MAX_ENVIRONMENT_INSTRUCTIONS,
   MAX_INSTRUCTIONS,
@@ -10,18 +12,22 @@ import {
   Theme,
   Workflow,
   type Catalog,
+  type ViewPartTable,
 } from "@app-mcp/format";
 import { parse as parseYaml } from "yaml";
 import type { z } from "zod";
 import type { CatalogSource, Snapshot } from "./runtime.js";
-import { contentHash } from "./views.js";
+import { contentHash, viewDocument } from "./views.js";
 
 /** A component as it sits on disk, ready to publish or serve. */
 export interface ComponentDir {
-  /** No `version` means the registry assigns one on publish. */
-  manifest: PublishManifest;
-  html: string;
-  /** Content hash of the bundle, as the registry computes it. */
+  /** The registry assigns the version on publish. */
+  manifest: ComponentManifest;
+  /** The page behind the component's own tool. Absent for a component that is only a part. */
+  html?: string;
+  /** The part's module and styles, served as `<hash>.js` and `<hash>.css`. */
+  part?: { js: string; jsHash: string; css?: string; cssHash?: string };
+  /** Content hash of the bundle, as the registry computes it; of the part's files for a component that is only a part. */
   hash: string;
   manifestPath: string;
   bundlePath: string;
@@ -55,16 +61,34 @@ export async function readComponentDir(dir: string): Promise<ComponentDir> {
   if (text === undefined) throw new Error(`no app-mcp.component.json in ${root} or its dist/; build it first`);
 
   const raw = parseJson(text, manifestPath) as Record<string, unknown>;
-  const parsed = PublishManifest.safeParse(raw);
+  const parsed = ComponentManifest.safeParse(raw);
   if (!parsed.success) throw new Error(`invalid manifest ${manifestPath}:\n${issues(parsed.error)}`);
 
+  const manifest = parsed.data;
   const bundlePath = resolve(dirname(manifestPath), typeof raw.bundle === "string" ? raw.bundle : "dist/index.html");
-  const html = await readFile(bundlePath, "utf8").catch(() => undefined);
-  if (html === undefined) throw new Error(`bundle not found at ${bundlePath}; build it first`);
-  const bytes = Buffer.byteLength(html);
-  if (bytes > MAX_PUBLISH_BYTES) throw new Error(`${bundlePath} is ${bytes} bytes; the build budget is ${MAX_PUBLISH_BYTES}`);
+  let html: string | undefined;
+  if (isTool(manifest)) {
+    html = await readFile(bundlePath, "utf8").catch(() => undefined);
+    if (html === undefined) throw new Error(`bundle not found at ${bundlePath}; build it first`);
+    const bytes = Buffer.byteLength(html);
+    if (bytes > MAX_PUBLISH_BYTES) throw new Error(`${bundlePath} is ${bytes} bytes; the build budget is ${MAX_PUBLISH_BYTES}`);
+  }
 
-  return { manifest: parsed.data, html, hash: contentHash(html), manifestPath, bundlePath };
+  let part: ComponentDir["part"];
+  if (isPart(manifest)) {
+    if (!manifest.part) throw new Error(`${manifest.name} is a part but ${manifestPath} names no part files; build it with @app-mcp/kit`);
+    const file = (name: string) => {
+      const path = resolve(dirname(manifestPath), name);
+      return readFile(path, "utf8").catch(() => {
+        throw new Error(`part file not found at ${path}; build it first`);
+      });
+    };
+    const [js, css] = await Promise.all([file(manifest.part.js), manifest.part.css ? file(manifest.part.css) : undefined]);
+    part = { js, jsHash: contentHash(js), ...(css === undefined ? {} : { css, cssHash: contentHash(css) }) };
+  }
+
+  const hash = contentHash([html, part?.js, part?.css].filter((text) => text !== undefined).join("\n"));
+  return { manifest, html, part, hash: part ? hash : contentHash(html!), manifestPath, bundlePath };
 }
 
 async function readSchema<T extends z.ZodType>(path: string, schema: T): Promise<z.infer<T>> {
@@ -153,7 +177,19 @@ export interface Reload {
   lines: string[];
 }
 
+/** Where a host's browser loads view files from: directory URLs ending in `/`. */
+export interface ViewAssetUrls {
+  /** The view shell and the modules parts share. */
+  shared: string;
+  /** Part files, as `<hash>.js` and `<hash>.css`. */
+  parts: string;
+}
+
 export interface LocalCatalog extends CatalogSource {
+  /** With `assets`, the snapshot has the `render_view` page, which loads the parts from there. */
+  snapshot(environment: string, assets?: ViewAssetUrls): Promise<Snapshot>;
+  /** A part file by name, `<hash>.js` or `<hash>.css`: every one seen since start, so open views keep loading. */
+  partFile(name: string): string | undefined;
   /** Reads every file again. */
   reload(): Promise<Reload>;
   /** Bumped on every change to what's served. */
@@ -249,9 +285,9 @@ function describe(before: State, after: State): string[] {
   const lines: string[] = [];
   for (const c of after.components) {
     const old = before.components.find((b) => b.manifest.name === c.manifest.name);
-    if (!old) lines.push(`${c.manifest.name}@${c.manifest.version ?? LOCAL_VERSION} added (${c.hash})`);
+    if (!old) lines.push(`${c.manifest.name} added (${c.hash})`);
     else if (old.hash !== c.hash || JSON.stringify(old.manifest) !== JSON.stringify(c.manifest))
-      lines.push(`${c.manifest.name}@${c.manifest.version ?? LOCAL_VERSION} reloaded (${c.hash})`);
+      lines.push(`${c.manifest.name} reloaded (${c.hash})`);
   }
   for (const b of before.components)
     if (!after.components.some((c) => c.manifest.name === b.manifest.name)) lines.push(`${b.manifest.name} removed`);
@@ -274,24 +310,45 @@ export async function localCatalog(options: LocalCatalogOptions): Promise<LocalC
   let state = await load(options);
   let revision = 1;
   const seen = new Map<string, string>();
-  const remember = () => state.components.forEach((c) => seen.set(c.hash, c.html));
+  const partFiles = new Map<string, string>();
+  const remember = () =>
+    state.components.forEach((c) => {
+      if (c.html !== undefined) seen.set(c.hash, c.html);
+      if (c.part) partFiles.set(`${c.part.jsHash}.js`, c.part.js);
+      if (c.part?.css !== undefined) partFiles.set(`${c.part.cssHash}.css`, c.part.css);
+    });
   remember();
 
   return {
-    async snapshot(environment): Promise<Snapshot> {
+    async snapshot(environment, assets): Promise<Snapshot> {
       const catalog: Catalog = {
         environment,
         theme: state.theme,
-        components: state.components.map(({ manifest, hash }) => {
-          const version = manifest.version ?? LOCAL_VERSION;
-          return { name: manifest.name, version, hash, manifest: { ...manifest, version } };
-        }),
+        // The hash is the URI's last part here: a rebuild is a new URI, which hosts load right away.
+        components: state.components.map(({ manifest, hash }) => ({
+          name: manifest.name,
+          version: LOCAL_VERSION,
+          ref: hash,
+          hash,
+          manifest,
+        })),
         instructions: state.instructions,
         workflows: state.workflows,
       };
-      return { catalog, bundles: Object.fromEntries(state.components.map((c) => [c.hash, c.html])) };
+      const bundles = Object.fromEntries(state.components.flatMap((c) => (c.html === undefined ? [] : [[c.manifest.name, c.html]])));
+      const parts: ViewPartTable = {};
+      for (const { manifest, part } of state.components) {
+        if (!part || !assets) continue;
+        parts[manifest.name] = {
+          js: new URL(`${part.jsHash}.js`, assets.parts).href,
+          ...(part.cssHash ? { css: new URL(`${part.cssHash}.css`, assets.parts).href } : {}),
+        };
+      }
+      const view = assets && Object.keys(parts).length ? viewDocument({ shared: assets.shared, parts }) : undefined;
+      return { catalog, bundles, view };
     },
-    async bundle(hash) {
+    partFile: (name) => partFiles.get(name),
+    async bundle(_name, hash) {
       return seen.get(hash);
     },
     async reload() {

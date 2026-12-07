@@ -1,12 +1,16 @@
-import { ImageIcon } from "lucide-react";
+import type { App } from "@modelcontextprotocol/ext-apps";
+import { ExternalLinkIcon, ImageIcon } from "lucide-react";
+import type { ReactNode } from "react";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useView } from "@/runtime/useView";
 import { Copyable, pending, useWorkspaceState, type Role } from "./shared";
 
 interface State {
   role: Role;
-  workspace: { id: string; name: string };
+  workspace: { id: string; name: string; slug: string };
   /** How hosts list the end-user MCP. */
   title: string;
   iconUrl: string | null;
@@ -26,6 +30,92 @@ function Stat({ label, value }: { label: string; value: number }) {
       <span className="text-lg font-semibold tabular-nums">{value}</span>
       <span className="text-xs text-muted-foreground">{label}</span>
     </div>
+  );
+}
+
+type Connector = State["connectors"][number];
+
+/** The server's name in a client's config: the slug, plus the environment outside prod. */
+const serverName = (slug: string, environment: string) => (environment === "prod" ? slug : `${slug}-${environment}`);
+
+const cursorLink = (name: string, url: string) =>
+  `https://cursor.com/en/install-mcp?name=${encodeURIComponent(name)}&config=${encodeURIComponent(btoa(JSON.stringify({ url })))}`;
+
+const vscodeLink = (name: string, url: string) =>
+  `https://vscode.dev/redirect/mcp/install?name=${encodeURIComponent(name)}&config=${encodeURIComponent(JSON.stringify({ type: "http", url }))}`;
+
+function open(app: App | null, url: string) {
+  if (app) void app.openLink({ url }).catch(() => window.open(url, "_blank", "noopener"));
+  else window.open(url, "_blank", "noopener");
+}
+
+/** One line per environment, labelled only when there is more than one. */
+function PerEnvironment({ connectors, children }: { connectors: Connector[]; children: (c: Connector) => ReactNode }) {
+  return (
+    <div className="flex flex-col gap-2">
+      {connectors.map((c) => (
+        <div key={c.environment} className="flex items-center gap-2">
+          {connectors.length > 1 && (
+            <Badge variant="outline" className="w-20 justify-center">
+              {c.environment}
+            </Badge>
+          )}
+          <div className="min-w-0 flex-1">{children(c)}</div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** How to add the end-user MCP in each kind of client, all built from the same addresses. */
+function InstallTabs({ app, slug, connectors }: { app: App | null; slug: string; connectors: Connector[] }) {
+  return (
+    <Tabs defaultValue="claude">
+      <TabsList>
+        <TabsTrigger value="claude">Claude / ChatGPT</TabsTrigger>
+        <TabsTrigger value="claude-code">Claude Code</TabsTrigger>
+        <TabsTrigger value="editors">Cursor / VS Code</TabsTrigger>
+        <TabsTrigger value="other">Other</TabsTrigger>
+      </TabsList>
+      <TabsContent value="claude" className="text-muted-foreground">
+        In Claude: Settings → Connectors → Add custom connector. In ChatGPT: Settings → Apps → Create (developer mode). Paste the address
+        above.
+      </TabsContent>
+      <TabsContent value="claude-code">
+        <PerEnvironment connectors={connectors}>
+          {(c) => (
+            <Copyable
+              value={`claude mcp add --transport http ${serverName(slug, c.environment)} ${c.url}`}
+              label={`Claude Code command for ${c.environment}`}
+            />
+          )}
+        </PerEnvironment>
+      </TabsContent>
+      <TabsContent value="editors">
+        <PerEnvironment connectors={connectors}>
+          {(c) => {
+            const name = serverName(slug, c.environment);
+            return (
+              <div className="flex flex-wrap gap-2">
+                <Button size="sm" variant="outline" onClick={() => open(app, cursorLink(name, c.url))}>
+                  <ExternalLinkIcon />
+                  Add to Cursor
+                </Button>
+                <Button size="sm" variant="outline" onClick={() => open(app, vscodeLink(name, c.url))}>
+                  <ExternalLinkIcon />
+                  Add to VS Code
+                </Button>
+              </div>
+            );
+          }}
+        </PerEnvironment>
+      </TabsContent>
+      <TabsContent value="other">
+        <PerEnvironment connectors={connectors}>
+          {(c) => <Copyable value={`npx add-mcp ${c.url}`} label={`Install command for ${c.environment}`} />}
+        </PerEnvironment>
+      </TabsContent>
+    </Tabs>
   );
 }
 
@@ -77,6 +167,7 @@ export function WorkspaceView() {
               </div>
             </div>
           ))}
+          {state.public && <InstallTabs app={view.app} slug={state.workspace.slug} connectors={state.connectors} />}
         </section>
       </CardContent>
     </Card>

@@ -6,9 +6,8 @@ import { createRegistryApp, type McpLogLine, type Store } from "./app.js";
 import { loadAssets, testDatabase } from "./testing.js";
 
 const html = (label: string) => `<!doctype html><html><body>${label}</body></html>`;
-const component = (name: string, version: string) => ({
+const component = (name: string) => ({
   name,
-  version,
   description: `Show ${name}.`,
   props: { type: "object", properties: { question: { type: "string" } }, required: ["question"] },
   tools: [],
@@ -53,14 +52,14 @@ beforeAll(async () => {
   acme = await store.createWorkspace("Acme");
   await store.createEnvironment(acme, "staging");
   admin = await store.createToken(acme, "admin", "test");
-  await store.publish(acme, component("rating", "1.0.0"), html("rating v1"));
-  await store.publish(acme, component("rating", "1.1.0"), html("rating v1.1"), "staging");
+  await store.publish(acme, component("rating"), html("rating v1"));
+  await store.publish(acme, component("rating"), html("rating v1.1"), "staging");
   await store.setTheme(acme, "prod", { light: { primary: "#16a34a" } });
   await store.saveWorkflow(acme, "prod", addItem);
   await store.saveWorkflow(acme, "prod", feedback);
 
   other = await store.createWorkspace("Other");
-  await store.publish(other, component("survey", "1.0.0"), html("survey"));
+  await store.publish(other, component("survey"), html("survey"));
 
   server = serve({ fetch: created.app.fetch, port: 0 });
   await new Promise((r) => server.once("listening", r));
@@ -142,7 +141,7 @@ describe("hosted end-user MCP", () => {
 
   it("leaves out the built-in form and chart, and components it stopped serving", async () => {
     await store.createEnvironment(acme, "lean");
-    await store.deployVersion(acme, "rating", "1.1.0", "lean");
+    await store.deployVersion(acme, "rating", "1.2", "lean");
     await store.setBuiltIns(acme, "lean", false);
     expect((await store.catalog(acme, "lean")).builtIns).toBe(false);
     expect((await (await mcpClient(`/w/acme/lean/mcp`)).listTools()).tools.map((t) => t.name)).toEqual(["render_rating_lean"]);
@@ -151,7 +150,7 @@ describe("hosted end-user MCP", () => {
     expect((await (await mcpClient(`/w/acme/lean/mcp`)).listTools()).tools).toEqual([]);
     await expect(store.removeComponent(acme, "rating", "lean")).rejects.toThrow(`lean doesn't serve "rating"`);
     // Its versions stay published: serving one again needs no rebuild.
-    expect((await store.deployVersion(acme, "rating", "1.1.0", "lean")).environments).toMatchObject({ lean: "1.1.0" });
+    expect((await store.deployVersion(acme, "rating", "1.2", "lean")).environments).toMatchObject({ lean: "1.2" });
     await store.deleteEnvironment(acme, "lean");
   });
 
@@ -213,7 +212,7 @@ describe("upstream for a company's own server (server token)", () => {
   it("serves private workspaces", async () => {
     const solo = await store.createWorkspace("Solo");
     await store.setHosted(solo, false);
-    await store.publish(solo, component("poll", "1.0.0"), html("poll v1"));
+    await store.publish(solo, component("poll"), html("poll v1"));
     expect(
       (await fetch(`${base}/w/solo/mcp`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })).status,
     ).toBe(404);
@@ -234,17 +233,50 @@ describe("upstream for a company's own server (server token)", () => {
     );
   });
 
-  it("keeps every component version readable for old messages", async () => {
-    const token = await store.createToken(acme, "server", "versions");
-    const staging = await mcpClient(`/w/acme/staging/mcp`, bearer(token));
-    const stagingUri = (
-      (await staging.listTools()).tools.find((t) => t.name === "render_rating_staging")!._meta as { ui: { resourceUri: string } }
-    ).ui.resourceUri;
+  it("serves a line's newest revision at the line's URI, and keeps older lines readable for old messages", async () => {
+    const lines = await store.createWorkspace("lines");
+    const token = await store.createToken(lines, "server", "sdk");
+    const uri = (line: number) => `ui://app-mcp/c/rating/${line}`;
+    const client = () => mcpClient(`/w/lines/mcp`, bearer(token));
+    const current = async () =>
+      ((await (await client()).listTools()).tools.find((t) => t.name === "render_rating")!._meta as { ui: { resourceUri: string } }).ui
+        .resourceUri;
+    const read = async (line: number) => ((await (await client()).readResource({ uri: uri(line) })).contents[0] as { text?: string }).text;
 
-    // Prod serves 1.0.0, yet still reads the 1.1.0 bundle by its hash.
-    const prod = await mcpClient(`/w/acme/mcp`, bearer(token));
-    expect(((await prod.readResource({ uri: stagingUri })).contents[0] as { text?: string }).text).toBe(html("rating v1.1"));
-    await expect(prod.readResource({ uri: "ui://app-mcp/c/rating/0000000000000000" })).rejects.toThrow();
+    await store.publish(lines, component("rating"), html("a"));
+    expect(await current()).toBe(uri(1));
+    expect(await read(1)).toBe(html("a"));
+
+    // A compatible build: the same URI now reads it, for new messages and ones rendered before it.
+    expect((await store.publish(lines, component("rating"), html("b"))).version).toBe("1.2");
+    expect(await current()).toBe(uri(1));
+    expect(await read(1)).toBe(html("b"));
+
+    // A breaking build opens line 2 for new messages; messages rendered on line 1 keep loading it.
+    const breaking = {
+      ...component("rating"),
+      props: { type: "object", properties: { prompt: { type: "string" } }, required: ["prompt"] },
+    };
+    expect((await store.publish(lines, breaking, html("c"))).version).toBe("2.1");
+    expect(await current()).toBe(uri(2));
+    expect(await read(2)).toBe(html("c"));
+    expect(await read(1)).toBe(html("b"));
+
+    // A fix for line 1 reaches its messages and leaves new ones on line 2.
+    expect((await store.publish(lines, component("rating"), html("b fixed"), "prod", { line: 1 })).version).toBe("1.3");
+    expect(await read(1)).toBe(html("b fixed"));
+    expect(await current()).toBe(uri(2));
+
+    // Removed from the environment: no tool, but what was rendered still loads.
+    await store.removeComponent(lines, "rating", "prod");
+    expect((await (await client()).listTools()).tools.map((t) => t.name)).not.toContain("render_rating");
+    expect(await read(2)).toBe(html("c"));
+
+    await expect((await client()).readResource({ uri: uri(9) })).rejects.toThrow();
+    await expect((await client()).readResource({ uri: "ui://app-mcp/c/rating/0000000000000000" })).rejects.toThrow();
+    // Lines are per environment: another one never served this component.
+    await store.createEnvironment(lines, "staging");
+    await expect((await mcpClient(`/w/lines/staging/mcp`, bearer(token))).readResource({ uri: uri(1) })).rejects.toThrow();
   });
 
   it("rejects bad tokens, other workspaces' tokens and non-server scopes", async () => {

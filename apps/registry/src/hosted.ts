@@ -5,7 +5,8 @@ import type { Context, Hono } from "hono";
 import { cors } from "hono/cors";
 import { ALLOWED } from "./api.js";
 import type { RegistryAppOptions } from "./app.js";
-import type { Store, WorkspaceInfo } from "./store.js";
+import { loaderShell, pointerKey, VIEW_POINTER } from "./static-assets.js";
+import { servedParts, toCatalog, type EnvironmentFile, type Store, type WorkspaceInfo } from "./store.js";
 import { consoleMcpLogger, describeMcpRequest, mcpOutcome, type McpLogLine } from "./mcp-log.js";
 import { builtInViews } from "./views.js";
 
@@ -45,20 +46,55 @@ function bundleCache(store: Store, maxBytes = 64 * 1024 * 1024) {
   };
 }
 
-/** The workspace's catalog and bundles, read from the registry's own database. */
-export function storeCatalog(store: Store, workspaceId: string, bundle: BundleLookup): CatalogSource {
+/**
+ * What one environment's MCP serves, from its catalog file: the line of each component new messages
+ * get, and any line it has served for messages rendered earlier.
+ *
+ * With static hosting a line's document is its loader, the same for every revision, and the line's
+ * public pointer names the scripts and styles. Without, it is the line's current bundle, inline.
+ */
+export function environmentCatalog(
+  state: EnvironmentFile,
+  workspaceId: string,
+  environment: string,
+  bundle: BundleLookup,
+  hosting: RegistryAppOptions["staticHosting"],
+  viewRuntime?: string,
+): CatalogSource {
+  /**
+   * The page behind `render_view`: a loader for the environment's view pointer, which names the parts it
+   * serves now. The same document whatever is published, so its `ui://` URI never changes.
+   */
+  function view(): UiBundle | undefined {
+    if (!hosting || !viewRuntime || !Object.keys(servedParts(state)).length) return undefined;
+    const origin = new URL(hosting.baseURL).origin;
+    return {
+      html: loaderShell(hosting, pointerKey(workspaceId, environment, VIEW_POINTER.name, VIEW_POINTER.line)),
+      // Part styles are fetched by the page, hence connectDomains.
+      _meta: { ui: { csp: { resourceDomains: [origin], connectDomains: [origin] } } },
+    };
+  }
+  async function document(name: string, ref: string): Promise<UiBundle | undefined> {
+    const line = /^[1-9]\d*$/.test(ref) ? state.components[name]?.lines[ref] : undefined;
+    const served = line && (await bundle(line.hash));
+    if (!served) return undefined;
+    if (!hosting) return served;
+    const meta = typeof served === "string" ? undefined : served._meta;
+    return { html: loaderShell(hosting, pointerKey(workspaceId, environment, name, Number(ref))), ...(meta ? { _meta: meta } : {}) };
+  }
   return {
-    async snapshot(environment) {
-      const catalog = await store.catalog(workspaceId, environment);
+    async snapshot() {
+      const catalog = toCatalog(environment, state);
       const bundles: Record<string, UiBundle> = {};
       await Promise.all(
-        catalog.components.map(async ({ hash }) => {
-          const html = await bundle(hash);
-          if (html !== undefined) bundles[hash] = html;
+        catalog.components.map(async ({ name, ref }) => {
+          const value = await document(name, ref);
+          if (value !== undefined) bundles[name] = value;
         }),
       );
-      return { catalog, bundles };
+      return { catalog, bundles, view: view() };
     },
+    bundle: document,
   };
 }
 
@@ -76,10 +112,9 @@ export async function createHostedMcp(
   bundle?: BundleLookup,
 ): Promise<McpServer> {
   const lookup = bundle ?? ((hash: string) => store.resource(workspace.id, hash));
-  const [branding, snapshot] = await Promise.all([
-    store.branding(workspace.id),
-    storeCatalog(store, workspace.id, lookup).snapshot(environment),
-  ]);
+  const [branding, state] = await Promise.all([store.branding(workspace.id), store.served(workspace.id, environment)]);
+  const source = environmentCatalog(state, workspace.id, environment, lookup, options.staticHosting, options.assets.viewRuntime);
+  const snapshot = await source.snapshot(environment);
   const label = environment === DEFAULT_ENVIRONMENT ? "" : ` (${environment})`;
   const instructions = snapshot && serverInstructions(snapshot.catalog.instructions, snapshot.catalog.workflows);
   const server = new McpServer(
@@ -105,7 +140,7 @@ export async function createHostedMcp(
   );
   await mountAppMcp(server, {
     views: builtInViews(options.assets),
-    registry: { snapshot: async () => snapshot, bundle: lookup },
+    registry: { snapshot: async () => snapshot, bundle: source.bundle },
     environment,
     dataTools,
   });
@@ -224,7 +259,7 @@ export function enableHosting(app: Hono, store: Store, options: RegistryAppOptio
     const environment = c.req.param("environment") ?? DEFAULT_ENVIRONMENT;
     const hosted = await resolve(c, String(c.req.param("workspace")), environment);
     if (hosted instanceof Response) return hosted;
-    const current = (await store.environment(hosted.workspace.id, environment))!.revision;
+    const current = (await store.served(hosted.workspace.id, environment)).revision;
     const etag = `"${current}"`;
     c.header("etag", etag);
     c.header("cache-control", "no-store");

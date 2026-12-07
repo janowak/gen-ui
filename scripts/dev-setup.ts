@@ -3,10 +3,10 @@
 // Main checkout: install and build; the ports are the ones in .claude/launch.json.
 // Linked worktree (an agent's): its own block of ports, a seeded registry on its own SQLite file, and
 // .env.worktree, which the registry, the demo and `pnpm app-mcp` load after .env.local, so its values win.
-// .claude/launch.json gets the worktree's ports, hidden from git with --skip-worktree. No wrangler, no tunnel.
+// .claude/launch.json (gitignored, local) gets the worktree's ports. No wrangler, no tunnel.
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { copyFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { parseEnv } from "node:util";
@@ -50,6 +50,12 @@ if (gitDir === commonDir) {
 const mainCheckout = dirname(commonDir);
 const local = join(root, ".env.local");
 if (!existsSync(local) && existsSync(join(mainCheckout, ".env.local"))) copyFileSync(join(mainCheckout, ".env.local"), local);
+// The local agent setup (CLAUDE.md, .claude/) is gitignored; bring it over the same way.
+if (!existsSync(join(root, "CLAUDE.md")) && existsSync(join(mainCheckout, "CLAUDE.md")))
+  copyFileSync(join(mainCheckout, "CLAUDE.md"), join(root, "CLAUDE.md"));
+for (const path of [".claude/settings.json", ".claude/skills"])
+  if (!existsSync(join(root, path)) && existsSync(join(mainCheckout, path)))
+    cpSync(join(mainCheckout, path), join(root, path), { recursive: true });
 
 const envPath = join(root, ".env.worktree");
 const previous = readEnv(envPath);
@@ -134,7 +140,15 @@ const launch = {
     {
       name: "serve",
       runtimeExecutable: "node",
-      runtimeArgs: ["packages/cli/dist/cli.js", "serve", "examples/rating", "examples/roast-my-github", "--port", String(ports.serve)],
+      runtimeArgs: [
+        "packages/cli/dist/cli.js",
+        "serve",
+        "examples/rating",
+        "examples/roast-my-github",
+        ...["header", "columns", "stat", "accordion", "key_values"].map((part) => `examples/parts/${part}`),
+        "--port",
+        String(ports.serve),
+      ],
       port: ports.serve,
     },
     { name: "demo", ...pnpm("@app-mcp/demo", "start"), port: ports.demo },
@@ -143,8 +157,8 @@ const launch = {
     { name: "site", ...vite("@app-mcp/site", ports.site), port: ports.site },
   ],
 };
+mkdirSync(join(root, ".claude"), { recursive: true });
 writeFileSync(join(root, ".claude/launch.json"), `${JSON.stringify(launch, null, 2)}\n`);
-git("update-index", "--skip-worktree", ".claude/launch.json");
 
 run("pnpm", ["install"]);
 run("pnpm", ["build"]);

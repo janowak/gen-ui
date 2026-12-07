@@ -193,26 +193,26 @@ describe("workflows", () => {
 });
 
 describe("components", () => {
-  const manifest = (version: string) => ({
+  const manifest = {
     name: "rating",
-    version,
     description: "Ask the user to rate something.",
     props: { type: "object", properties: { question: { type: "string" } }, required: ["question"] },
     tools: [],
-  });
-  const bundles: Record<string, string> = { aaaa: "<p>rating 1.0.0</p>", bbbb: "<p>rating 1.1.0</p>" };
-  const source = (hash: string, version: string): CatalogSource => ({
+  };
+  // Line 1 and line 2 of the component, as the registry serves them: the URI names the line.
+  const bundles: Record<string, string> = { "1": "<p>rating 1.3</p>", "2": "<p>rating 2.1</p>" };
+  const source = (ref: string, version: string): CatalogSource => ({
     snapshot: async () => ({
       catalog: {
         environment: "prod",
         theme: null,
         instructions: null,
         workflows: [],
-        components: [{ name: "rating", version, hash, manifest: manifest(version) }],
+        components: [{ name: "rating", version, ref, hash: `hash-${ref}`, manifest }],
       },
-      bundles: { [hash]: bundles[hash]! },
+      bundles: { rating: bundles[ref]! },
     }),
-    bundle: async (h) => bundles[h],
+    bundle: async (name, r) => (name === "rating" ? bundles[r] : undefined),
   });
 
   async function connectTo(server: McpServer) {
@@ -222,30 +222,30 @@ describe("components", () => {
     return client;
   }
 
-  it("serves earlier versions by hash through the source's bundle lookup", async () => {
+  it("serves older lines through the source's bundle lookup", async () => {
     const server = new McpServer({ name: "test", version: "1.0.0" });
-    await mountAppMcp(server, { views, registry: source("bbbb", "1.1.0") });
+    await mountAppMcp(server, { views, registry: source("2", "2.1") });
     const c = await connectTo(server);
     const { tools } = await c.listTools();
-    expect(tools.find((t) => t.name === "render_rating")?._meta?.ui).toEqual({ resourceUri: "ui://app-mcp/c/rating/bbbb" });
-    const old = await c.readResource({ uri: "ui://app-mcp/c/rating/aaaa" });
-    expect((old.contents[0] as { text: string }).text).toBe("<p>rating 1.0.0</p>");
-    await expect(c.readResource({ uri: "ui://app-mcp/c/rating/ffff" })).rejects.toThrow();
+    expect(tools.find((t) => t.name === "render_rating")?._meta?.ui).toEqual({ resourceUri: "ui://app-mcp/c/rating/2" });
+    const old = await c.readResource({ uri: "ui://app-mcp/c/rating/1" });
+    expect((old.contents[0] as { text: string }).text).toBe("<p>rating 1.3</p>");
+    await expect(c.readResource({ uri: "ui://app-mcp/c/rating/9" })).rejects.toThrow();
   });
 
   it("remove() takes everything off the server, so it can be mounted again with a new snapshot", async () => {
     const server = new McpServer({ name: "test", version: "1.0.0" });
-    const mounted = await mountAppMcp(server, { views, registry: source("aaaa", "1.0.0") });
+    const mounted = await mountAppMcp(server, { views, registry: source("1", "1.3") });
     const c = await connectTo(server);
     const changed = new Promise<void>((resolve) => c.setNotificationHandler("notifications/tools/list_changed", () => resolve()));
 
     mounted.remove();
     expect((await c.listTools()).tools).toEqual([]);
-    await mountAppMcp(server, { views, registry: source("bbbb", "1.1.0") });
+    await mountAppMcp(server, { views, registry: source("2", "2.1") });
     await changed;
 
     const { tools } = await c.listTools();
-    expect(tools.find((t) => t.name === "render_rating")?._meta?.ui).toEqual({ resourceUri: "ui://app-mcp/c/rating/bbbb" });
+    expect(tools.find((t) => t.name === "render_rating")?._meta?.ui).toEqual({ resourceUri: "ui://app-mcp/c/rating/2" });
     expect(tools.map((t) => t.name).sort()).toEqual(["render_chart", "render_form", "render_rating"]);
   });
 });

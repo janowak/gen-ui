@@ -1,6 +1,7 @@
 export { z } from "zod";
 export { defineComponent, toManifest, type ComponentDefinition } from "./define.js";
-export { mount } from "./mount.js";
+export { documentTheme, mount } from "./mount.js";
+export { definePart, mountPart, type PartContext, type PartContextOf, type PartDefinition, type PartOptions } from "./part.js";
 export {
   createRuntime,
   type ComponentContext,

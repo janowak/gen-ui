@@ -58,11 +58,11 @@ Register its URL: `app-mcp env set prod --refresh-url https://mcp.acme.com/app-m
 
 ## How it works
 
-- **Listing:** app-mcp's tools and prompts are listed on a daemon thread and kept in memory, so `tools/list` on your server costs no round trip to app-mcp. `ui://` resources are content-hashed, so each one is fetched once.
+- **Listing:** app-mcp's tools and prompts are listed on a daemon thread and kept in memory, so `tools/list` on your server costs no round trip to app-mcp. so are the `ui://` resources its tools render into; both are read again when the environment's revision changes.
 - **Changes:** every change to what an environment serves bumps its revision. A check is one small request to `.../revision` next to the MCP URL; the tools are re-listed only when it changed. Checks run in the background when app-mcp's tools are used (at most every `refresh_seconds`) and when app-mcp calls your refresh endpoint.
 - **Calls:** every call goes to app-mcp. When app-mcp is down, a call returns "app-mcp is unavailable right now, try again shortly." There is no cache file: nothing renders while app-mcp is down.
 - **Schemas:** tools keep app-mcp's JSON Schemas. `MCPServer` has no public way to give `add_tool` a JSON Schema, so `mount_app_mcp` registers each tool with `add_tool` and then sets the registered tool's `parameters`, through `server._tool_manager`. app-mcp validates the arguments.
-- **Old messages:** `MCPServer` has no `remove_resource`, so replaced `ui://` resources stay listed. They and any earlier component version (`ui://app-mcp/c/<name>/<hash>`) are read from app_mcp.
+- **Old messages:** `MCPServer` has no `remove_resource`, so replaced `ui://` resources stay listed. They and any older line of a component (`ui://app-mcp/c/<name>/<line>`) are read from app_mcp.
 - **Notifications:** in watch mode, `list_changed` reaches clients in two ways. 2025-11-25 (handshake) clients get it on their connection, which is tracked from `initialize`. 2026-07-28 clients get it through `subscriptions/listen`. Pass `bus=` if your server runs replicas behind a shared bus.
 - **What app-mcp sees:** in app-mcp's cloud, app-mcp sees what the model passes to its tools (form specs, pre-filled values, inline chart rows), never your own tool calls or results. If that matters, self-host app-mcp.
 

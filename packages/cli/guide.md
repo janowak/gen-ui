@@ -9,6 +9,7 @@ Work through the steps in order. Stop and ask the person only where a step says 
 - **A workspace** in app-mcp holds components, a theme, instructions and workflows. It has environments; `prod` always exists.
 - **The end-user MCP** is the connector the company's customers add to their chat. It offers `render_form`, `render_chart` and one `render_<name>` tool per published component.
 - **A component** is a small web view (TypeScript, any framework) with typed props. The model calls `render_<name>` with those props and the view appears in the chat.
+- **A part** is a component the model places in a page next to other parts (a header, a stat, an accordion). Once an environment serves parts, the end-user MCP also offers `render_view`, which composes them into one view. Make a component a part with `surfaces: ["part"]` and a `src/part.ts`; see the `@app-mcp/kit` README.
 - **A workflow** is a playbook in plain words that tells the model when and how to use the tools and components.
 
 ## 1. Sign in

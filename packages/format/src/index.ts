@@ -7,3 +7,4 @@ export * from "./registry.js";
 export * from "./workflow.js";
 export * from "./meta.js";
 export * from "./branding.js";
+export * from "./view.js";

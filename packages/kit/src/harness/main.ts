@@ -747,7 +747,7 @@ function listen() {
       const changed = JSON.stringify([next.props, next.tools]) !== JSON.stringify([manifest.props, manifest.tools]);
       manifest = next;
       ensureMocks();
-      nameEl.textContent = `${manifest.name}@${manifest.version}`;
+      nameEl.textContent = manifest.name;
       if (changed) renderToolsSection();
     }
     renderPropsSection();
@@ -769,7 +769,7 @@ if (!first) {
   settings = loadSettings();
   ensureMocks();
   layout();
-  nameEl.textContent = `${manifest.name}@${manifest.version}`;
+  nameEl.textContent = manifest.name;
   renderPropsSection();
   renderHostSection();
   renderToolsSection();

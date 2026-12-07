@@ -15,6 +15,8 @@ export { authConfigFromEnv, type AuthConfig } from "./auth.js";
 export { openDatabase } from "./db-node.js";
 export { enableManagement } from "./management.js";
 
+export { directoryFiles } from "./files-node.js";
+export { memoryFiles, type RegistryFiles } from "./files.js";
 export { fileAssetStore } from "./static-assets-node.js";
 export { externalize, type StaticHosting, type StaticAssetStore } from "./static-assets.js";
 export { hostViews } from "./views.js";

@@ -1,15 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { watch, type FSWatcher } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import type { AddressInfo } from "node:net";
 import { createRequire } from "node:module";
 import { basename, dirname, resolve } from "node:path";
 import { serve as listen, type ServerType } from "@hono/node-server";
 import { McpServer, WebStandardStreamableHTTPServerTransport, type Transport } from "@modelcontextprotocol/server";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
-import { localCatalog, type LocalCatalog, type LocalCatalogOptions } from "./local.js";
+import { localCatalog, type LocalCatalog, type LocalCatalogOptions, type ViewAssetUrls } from "./local.js";
 import { mountAppMcp, type Mounted } from "./runtime.js";
-import { viewBundles, type ViewBundle, type ViewName } from "./views.js";
+import { contentHash, viewBundles, type ViewBundle, type ViewName } from "./views.js";
 
 const require = createRequire(import.meta.url);
 
@@ -20,9 +20,30 @@ export async function loadViews(): Promise<Record<ViewName, ViewBundle>> {
   return viewBundles({ form, chart });
 }
 
+/** The `render_view` shell and the modules parts share, from @app-mcp/kit. */
+export interface ViewAssets {
+  /** Of every file: part of their URLs, so they can be cached for good. */
+  hash: string;
+  files: Map<string, string>;
+}
+
+/** Undefined when the installed @app-mcp/kit has no view build: then there is no `render_view`. */
+export async function loadViewAssets(): Promise<ViewAssets | undefined> {
+  try {
+    const dir = dirname(require.resolve("@app-mcp/kit/view/shell.js"));
+    const names = (await readdir(dir)).filter((name) => name.endsWith(".js")).sort();
+    const files = new Map(await Promise.all(names.map(async (name) => [name, await readFile(resolve(dir, name), "utf8")] as const)));
+    return { hash: contentHash([...files].flat().join("\n")), files };
+  } catch {
+    return undefined;
+  }
+}
+
 export interface LocalMcpOptions {
   catalog: LocalCatalog;
   views: Record<ViewName, ViewBundle>;
+  /** With these, parts are served under /assets and `render_view` composes them. HTTP only. */
+  viewAssets?: ViewAssets;
   /**
    * Serve as this environment: tool and prompt names end in `_<name>`, so the local connector can
    * sit next to prod's in the same chat. Default: none, so tool names match prod.
@@ -36,7 +57,19 @@ interface Session {
   server: McpServer;
   mounted: Mounted;
   dataTools: boolean;
+  /** Where this session's browser loads view files from: the origin its client reached this server at. */
+  assets?: ViewAssetUrls;
   transport?: WebStandardStreamableHTTPServerTransport;
+}
+
+/** Files that never change under their URL: the hash is in it. */
+function immutable(body: string, name: string): Response {
+  return new Response(body, {
+    headers: {
+      "content-type": name.endsWith(".css") ? "text/css; charset=utf-8" : "text/javascript; charset=utf-8",
+      "cache-control": "public, max-age=31536000, immutable",
+    },
+  });
 }
 
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
@@ -73,9 +106,20 @@ export function createLocalMcp(options: LocalMcpOptions) {
   const stdio = new Set<Session>();
   let remounting = Promise.resolve();
 
-  const mount = (server: McpServer, dataTools: boolean) => mountAppMcp(server, { views, registry: catalog, environment, dataTools });
+  const viewAssets = options.viewAssets;
+  const VIEW_PATH = viewAssets ? `/assets/view/${viewAssets.hash}/` : undefined;
+  const PARTS_PATH = "/assets/parts/";
 
-  async function open(dataTools: boolean): Promise<Session> {
+  const mount = (server: McpServer, dataTools: boolean, assets?: ViewAssetUrls) =>
+    mountAppMcp(server, {
+      views,
+      registry: { snapshot: (name) => catalog.snapshot(name, assets), bundle: (name, ref) => catalog.bundle!(name, ref) },
+      environment,
+      dataTools,
+    });
+
+  async function open(dataTools: boolean, origin?: string): Promise<Session> {
+    const assets = origin && VIEW_PATH ? { shared: `${origin}${VIEW_PATH}`, parts: `${origin}${PARTS_PATH}` } : undefined;
     const instructions = catalog.instructions();
     const server = new McpServer(
       { name: "app-mcp-local", title: "app-mcp (local)", version: "0.1.0" },
@@ -89,7 +133,7 @@ export function createLocalMcp(options: LocalMcpOptions) {
         ],
       },
     );
-    return { server, mounted: await mount(server, dataTools), dataTools };
+    return { server, mounted: await mount(server, dataTools, assets), dataTools, assets };
   }
 
   async function handleMcp(request: Request): Promise<Response> {
@@ -101,7 +145,7 @@ export function createLocalMcp(options: LocalMcpOptions) {
     }
     if (request.method !== "POST") return rpcError(400, "Missing mcp-session-id. Start with initialize.");
 
-    const session = await open(request.headers.has("authorization"));
+    const session = await open(request.headers.has("authorization"), new URL(request.url).origin);
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: randomUUID,
       onsessioninitialized: (sessionId) => void sessions.set(sessionId, session),
@@ -133,6 +177,16 @@ export function createLocalMcp(options: LocalMcpOptions) {
         if (request.headers.get("if-none-match") === etag) return new Response(null, { status: 304, headers: { ...CORS, etag } });
         return withCors(Response.json({ revision: catalog.revision() }, { headers: { etag, "cache-control": "no-store" } }));
       }
+      if (request.method === "GET" && VIEW_PATH && url.pathname.startsWith(VIEW_PATH)) {
+        const name = url.pathname.slice(VIEW_PATH.length);
+        const body = viewAssets!.files.get(name);
+        if (body !== undefined) return withCors(immutable(body, name));
+      }
+      if (request.method === "GET" && url.pathname.startsWith(PARTS_PATH)) {
+        const name = url.pathname.slice(PARTS_PATH.length);
+        const body = catalog.partFile(name);
+        if (body !== undefined) return withCors(immutable(body, name));
+      }
       return withCors(Response.json({ error: "Not found. The MCP is at /mcp." }, { status: 404 }));
     },
     /** One client over a transport it owns, such as stdio. Only renders: no data tools. */
@@ -147,7 +201,7 @@ export function createLocalMcp(options: LocalMcpOptions) {
       remounting = remounting.then(async () => {
         for (const session of [...sessions.values(), ...stdio]) {
           session.mounted.remove();
-          session.mounted = await mount(session.server, session.dataTools);
+          session.mounted = await mount(session.server, session.dataTools, session.assets);
         }
       });
       return remounting;
@@ -238,6 +292,7 @@ export async function startServe(options: ServeOptions): Promise<Served> {
   const mcp = createLocalMcp({
     catalog,
     views: await loadViews(),
+    viewAssets: options.stdio ? undefined : await loadViewAssets(),
     suffix: options.suffix,
     anyHost: options.host !== undefined && options.host !== "127.0.0.1" && options.host !== "localhost",
   });

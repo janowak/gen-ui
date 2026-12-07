@@ -48,7 +48,7 @@ export interface AppMcpClient {
    * server picks up a change at its next start; per-request servers pick it up right away.
    */
   instructions(): string | undefined;
-  /** A `ui://` resource a current tool points at. Content-hashed, so fetched once. */
+  /** A `ui://` resource a current tool points at, as of the last load: read again whenever app-mcp changes. */
   resource(uri: string): ReadResourceResult | undefined;
   readResource(uri: string): Promise<ReadResourceResult>;
   /** Forwards a call to app-mcp. When app-mcp can't be reached, returns an error result the model can relay. */
@@ -76,7 +76,7 @@ export function resourceUri(tool: Tool): string | undefined {
 
 /**
  * Connects to app-mcp's end-user MCP. Tools and prompts are listed in the background and kept in
- * memory, so listing them on your server costs no round trip; `ui://` resources are fetched once.
+ * memory, so listing them on your server costs no round trip; so are the `ui://` resources they render into.
  * Calls always go to app-mcp. The copy is checked in the background when it's used and older than
  * `refreshSeconds`, and right away when app-mcp calls your refresh endpoint (`refreshHandler`).
  */
@@ -135,23 +135,30 @@ export function connectAppMcp(options: AppMcpClientOptions): AppMcpClient {
         : [],
       instructions: client.getInstructions(),
     }));
+    // A component's URI names its line, not its content: what it serves may have changed with the revision.
+    const read = new Map<string, ReadResourceResult>();
     for (const tool of tools) {
       const uri = resourceUri(tool);
-      if (uri && !resources.has(uri)) resources.set(uri, await request((client) => client.readResource({ uri }, { timeout })));
+      if (uri && !read.has(uri)) read.set(uri, await request((client) => client.readResource({ uri }, { timeout })));
     }
+    for (const [uri, result] of read) resources.set(uri, result);
     const next: Snapshot = { tools, prompts, ...(instructions ? { instructions } : {}) };
     if (JSON.stringify(snapshot) === JSON.stringify(next)) return;
     snapshot = next;
     for (const listener of listeners) listener();
   }
 
-  /** app-mcp's current revision of this environment; undefined when the URL has no `/revision` next to it. */
+  /**
+   * app-mcp's current revision of this environment; undefined when the URL has no `/revision` next to it.
+   * Sent with the revision this client has as its ETag, so "nothing changed" comes back empty (304).
+   */
   async function latestRevision(): Promise<number | undefined> {
     if (!revisionUrl) return undefined;
     const res = await (options.fetch ?? fetch)(revisionUrl, {
-      headers: { authorization: `Bearer ${options.token}` },
+      headers: { authorization: `Bearer ${options.token}`, ...(revision !== undefined ? { "if-none-match": `"${revision}"` } : {}) },
       signal: AbortSignal.timeout(timeout),
     });
+    if (res.status === 304) return revision;
     if (!res.ok) throw new Error(`HTTP ${res.status} from ${revisionUrl}`);
     return ((await res.json()) as { revision: number }).revision;
   }

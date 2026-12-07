@@ -7,4 +7,7 @@ import { hostViews } from "../src/views.js";
 const hosting = { baseURL: "https://app-mcp-assets.invalid/assets/", store: fileAssetStore("dist-static/assets") };
 const assets = await hostViews(await loadAssets(), hosting);
 await mkdir("dist-static", { recursive: true });
-await writeFile("dist-static-views.txt", JSON.stringify({ views: assets.views, viewMetadata: assets.viewMetadata }));
+await writeFile(
+  "dist-static-views.txt",
+  JSON.stringify({ views: assets.views, viewMetadata: assets.viewMetadata, viewRuntime: assets.viewRuntime }),
+);

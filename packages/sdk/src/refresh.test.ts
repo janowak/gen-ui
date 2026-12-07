@@ -7,10 +7,9 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { connectAppMcp, mountAppMcp, refreshHandler, type AppMcpClient } from "./index.js";
 
 const html = (label: string) => `<!doctype html><html><body>${label}</body></html>`;
-const rating = (version: string) => ({
+const rating = (description: string) => ({
   name: "rating",
-  version,
-  description: "Ask the user to rate something.",
+  description,
   props: { type: "object", properties: { question: { type: "string" } } },
   tools: [],
 });
@@ -54,9 +53,9 @@ async function companyServer(appMcp: AppMcpClient) {
   return { client, notified };
 }
 
-async function ratingUri(client: Client): Promise<string | undefined> {
-  const tool = (await client.listTools()).tools.find((t) => t.name === "render_rating");
-  return (tool?._meta as { ui?: { resourceUri?: string } } | undefined)?.ui?.resourceUri;
+/** The two published revisions of rating differ in what the model reads, so serving the other one changes the tool. */
+async function ratingDescription(client: Client): Promise<string | undefined> {
+  return (await client.listTools()).tools.find((t) => t.name === "render_rating")?.description;
 }
 
 beforeAll(async () => {
@@ -64,9 +63,9 @@ beforeAll(async () => {
   ({ store, refresher } = created);
   acme = await store.createWorkspace("Acme");
   token = await store.createToken(acme, "server", "acme-mcp");
-  await store.publish(acme, rating("1.0.0"), html("rating v1"));
-  await store.publish(acme, rating("1.1.0"), html("rating v1.1"), "prod");
-  await store.deployVersion(acme, "rating", "1.0.0", "prod");
+  await store.publish(acme, rating("Ask for a rating."), html("rating v1"));
+  await store.publish(acme, rating("Ask for a rating, with a comment."), html("rating v1.1"), "prod");
+  await store.deployVersion(acme, "rating", "1.1", "prod");
   registry = await listen(created.app.fetch);
   url = `http://localhost:${port(registry)}/w/acme/mcp`;
 });
@@ -86,42 +85,42 @@ describe("refresh", () => {
     await appMcp.refresh();
     expect(upstream).toBe(before + 1); // the revision, nothing else
 
-    await store.deployVersion(acme, "rating", "1.1.0", "prod");
+    await store.deployVersion(acme, "rating", "1.2", "prod");
     await appMcp.refresh();
     expect(upstream).toBeGreaterThan(before + 2);
     expect(appMcp.revision()).toBe((await store.environment(acme, "prod"))?.revision);
-    await store.deployVersion(acme, "rating", "1.0.0", "prod");
+    await store.deployVersion(acme, "rating", "1.1", "prod");
   });
 
   it("checks an old copy in the background when app-mcp's tools are used", async () => {
     const appMcp = connect(0.05);
     const { client, notified } = await companyServer(appMcp);
-    const before = await ratingUri(client);
+    const before = await ratingDescription(client);
 
-    await store.deployVersion(acme, "rating", "1.1.0", "prod");
+    await store.deployVersion(acme, "rating", "1.2", "prod");
     await new Promise((resolve) => setTimeout(resolve, 80));
     // Answered from the copy at once; the check runs after it.
     await client.callTool({ name: "render_form", arguments: { fields: [{ name: "notes", label: "Notes", type: "textarea" }] } });
     await vi.waitFor(() => expect(notified).toHaveBeenCalled());
-    expect(await ratingUri(client)).not.toBe(before);
-    await store.deployVersion(acme, "rating", "1.0.0", "prod");
+    expect(await ratingDescription(client)).not.toBe(before);
+    await store.deployVersion(acme, "rating", "1.1", "prod");
   });
 
   it("updates a watching server right away when app-mcp calls its refresh endpoint", async () => {
     const appMcp = connect();
     const { client, notified } = await companyServer(appMcp);
-    const before = await ratingUri(client);
+    const before = await ratingDescription(client);
     const endpoint = await listen(refreshHandler(appMcp));
     await store.setRefreshUrl(acme, "prod", `http://localhost:${port(endpoint)}/app-mcp/refresh`);
 
-    await store.deployVersion(acme, "rating", "1.1.0", "prod");
+    await store.deployVersion(acme, "rating", "1.2", "prod");
     await refresher.idle();
     await vi.waitFor(() => expect(notified).toHaveBeenCalled());
-    expect(await ratingUri(client)).not.toBe(before);
+    expect(await ratingDescription(client)).not.toBe(before);
     expect((await store.environment(acme, "prod"))?.lastRefresh).toMatchObject({ ok: true, status: 202 });
 
     await store.setRefreshUrl(acme, "prod", null);
-    await store.deployVersion(acme, "rating", "1.0.0", "prod");
+    await store.deployVersion(acme, "rating", "1.1", "prod");
   });
 
   it("ignores refresh calls for a revision it already has, and anything but POST", async () => {

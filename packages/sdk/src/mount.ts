@@ -98,10 +98,10 @@ export async function mountAppMcp(server: McpServer, { appMcp, watch = false }: 
       appMcp.readResource(uri),
     );
 
-  // Earlier component versions, for old messages the host renders again: read from app-mcp.
+  // Older lines of components, for old messages the host renders again: read from app-mcp.
   server.registerResource(
     "app-mcp component version",
-    new ResourceTemplate("ui://app-mcp/c/{name}/{hash}", { list: undefined }),
+    new ResourceTemplate("ui://app-mcp/c/{name}/{ref}", { list: undefined }),
     { mimeType: RESOURCE_MIME_TYPE },
     (uri) => appMcp.readResource(uri.href),
   );

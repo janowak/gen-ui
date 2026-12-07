@@ -7,7 +7,6 @@ import { createRuntime, createViewStore, defineComponent, storageBackend, themeV
 
 const rating = defineComponent({
   name: "rating",
-  version: "1.0.0",
   description: "Rate something.",
   props: z.object({ question: z.string(), max: z.number().int().min(3).optional() }),
   tools: ["save_rating"],

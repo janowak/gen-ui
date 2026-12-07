@@ -2,39 +2,51 @@ import { componentMetadata } from "@app-mcp/format";
 import { randomUUID } from "node:crypto";
 import {
   ChartSpec,
+  checkView,
   COMPONENT_CONTRACT,
   DEFAULT_ENVIRONMENT,
+  describeParts,
   FormSpec,
   isCommand,
+  isPart,
+  isTool,
   NO_DATA_TOOLS_META_KEY,
   PREVIEW_META_KEY,
   THEME_META_KEY,
   VIEW_CONTENT_KEY,
   VIEW_ID_META_KEY,
+  ViewSpec,
   type Catalog,
   type CatalogComponent,
+  type ComponentManifest,
   type Theme,
   workflowMessage,
 } from "@app-mcp/format";
 import { registerAppResource, registerAppTool, RESOURCE_MIME_TYPE } from "@modelcontextprotocol/ext-apps/server";
 import { fromJsonSchema, ResourceNotFoundError, ResourceTemplate, type McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { document, type UiBundle, type ViewBundle, type ViewName } from "./views.js";
+import { contentHash, document, type UiBundle, type ViewBundle, type ViewName } from "./views.js";
 
-/** An environment's catalog plus every bundle it references. */
+/** An environment's catalog plus the document of each component in it, by component name. */
 export interface Snapshot {
   catalog: Catalog;
   bundles: Record<string, UiBundle>;
+  /**
+   * The page behind `render_view` (`viewDocument`), which loads the catalog's parts. Absent where
+   * parts can't be served as files, such as over stdio: then there is no `render_view`.
+   */
+  view?: UiBundle;
 }
 
 /** Where custom components, workflows and the theme come from: the registry's store, or files on disk. */
 export interface CatalogSource {
   snapshot(environment: string): Promise<Snapshot | undefined>;
   /**
-   * Any component bundle by content hash, including versions the snapshot no longer serves, so
-   * old messages a host renders again still load. Without it, only the current versions resolve.
+   * The document behind any `ui://app-mcp/c/<name>/<ref>`, including ones the snapshot no longer
+   * offers, so old messages a host renders again still load: an older line in the registry, an earlier
+   * build in `app-mcp serve`. Without it, only the snapshot's components resolve.
    */
-  bundle?(hash: string): Promise<UiBundle | undefined>;
+  bundle?(name: string, ref: string): Promise<UiBundle | undefined>;
 }
 
 /** What `mountAppMcp` registered. `remove()` takes it all off the server, which tells connected clients the lists changed. */
@@ -224,11 +236,12 @@ export async function mountAppMcp(target: McpServer, options: AppMcpOptions): Pr
     );
   }
 
-  // Registry components: render_<name>, each backed by its own content-hashed ui:// resource.
+  // Registry components: render_<name>, each backed by its own ui:// resource. The registry names the
+  // component's line there, so the document is read fresh on every request and follows the line.
   function mountComponent(component: CatalogComponent, value: UiBundle) {
     const { html, _meta } = document(value);
-    const { manifest, hash } = component;
-    const uri = `ui://app-mcp/c/${manifest.name}/${hash}`;
+    const { manifest, ref } = component;
+    const uri = `ui://app-mcp/c/${manifest.name}/${ref}`;
     registerAppResource(server, `app-mcp ${manifest.name}`, uri, { mimeType: RESOURCE_MIME_TYPE }, async () => ({
       contents: [{ uri, mimeType: RESOURCE_MIME_TYPE, text: html, _meta: componentMetadata(manifest.csp, _meta) }],
     }));
@@ -248,6 +261,7 @@ export async function mountAppMcp(target: McpServer, options: AppMcpOptions): Pr
     );
   }
 
+  const parts: ComponentManifest[] = [];
   for (const component of snapshot?.catalog.components ?? []) {
     // Built with a newer @app-mcp/kit than this server serves: it would render without data it expects.
     if ((component.manifest.contract ?? 0) > COMPONENT_CONTRACT) {
@@ -259,19 +273,64 @@ export async function mountAppMcp(target: McpServer, options: AppMcpOptions): Pr
       }
       continue;
     }
-    const html = snapshot!.bundles[component.hash];
-    if (html) mountComponent(component, html);
+    const html = snapshot!.bundles[component.name];
+    if (html && isTool(component.manifest)) mountComponent(component, html);
+    if (isPart(component.manifest)) parts.push(component.manifest);
   }
 
-  // Earlier versions of components, for old messages the host renders again. Bundles are immutable and kept.
+  // Parts: one render_view tool for all of them. The model composes a page from the list in its description.
+  if (snapshot?.view && parts.length) {
+    const { html, _meta } = document(snapshot.view);
+    const uri = `ui://app-mcp/view/${contentHash(JSON.stringify({ html, _meta }))}`;
+    const viewTool = options.preview ? "preview_view" : `render_view${suffix}`;
+    const validators = new Map(parts.map((part) => [part.name, fromJsonSchema(part.props as Parameters<typeof fromJsonSchema>[0])]));
+    registerAppResource(server, "app-mcp view", uri, { mimeType: RESOURCE_MIME_TYPE }, async () => ({
+      contents: [{ uri, mimeType: RESOURCE_MIME_TYPE, text: html, _meta }],
+    }));
+    registerAppTool(
+      server,
+      viewTool,
+      {
+        title: options.preview ? "Preview view" : `Show view${label}`,
+        description:
+          preview +
+          "Show a page composed of this workspace's parts inside the chat, top to bottom. Use it when one answer needs several pieces together " +
+          "(a heading, figures, sections, an action). Only the parts below exist; there is no free text or HTML, so put every word in a part's props. " +
+          "Parts listed as taking children hold other parts in `children`.\n\nParts:\n" +
+          describeParts(parts),
+        inputSchema: ViewSpec,
+        _meta: { ui: { resourceUri: uri } },
+      },
+      async (spec) => {
+        const problems = await checkView(spec, parts, async (part, props) => {
+          const result = await validators.get(part.name)!["~standard"].validate(props);
+          return (result.issues ?? []).map((issue) => {
+            const path = (issue.path ?? []).map((key) => (typeof key === "object" ? key.key : key)).join(".");
+            return path ? `${path}: ${issue.message}` : issue.message;
+          });
+        });
+        if (problems.length) {
+          const text = `The view was not shown:\n${problems.map((problem) => `- ${problem}`).join("\n")}\nFix it and call ${viewTool} again.`;
+          return { isError: true, content: [{ type: "text" as const, text }] };
+        }
+        const names = [...new Set(spec.parts.map((part) => part.component))].join(", ");
+        return {
+          content: [{ type: "text" as const, text: `Showing view${spec.title ? ` "${spec.title}"` : ""} (${names}).` }],
+          ...(await rendered()),
+        };
+      },
+    );
+  }
+
+  // Older lines and earlier builds of components, for old messages the host renders again.
   const lookup = registry?.bundle?.bind(registry);
   if (lookup) {
     server.registerResource(
       "app-mcp component version",
-      new ResourceTemplate("ui://app-mcp/c/{name}/{hash}", { list: undefined }),
+      new ResourceTemplate("ui://app-mcp/c/{name}/{ref}", { list: undefined }),
       { mimeType: RESOURCE_MIME_TYPE },
-      async (uri, { hash }) => {
-        const value = await lookup(String(hash));
+      async (uri, { name, ref }) => {
+        const value = await lookup(String(name), String(ref));
         if (value === undefined) throw new ResourceNotFoundError(uri.href);
         const { html, _meta } = document(value);
         return { contents: [{ uri: uri.href, mimeType: RESOURCE_MIME_TYPE, text: html, _meta }] };

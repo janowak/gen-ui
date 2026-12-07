@@ -188,10 +188,13 @@ class AppMcpClient:
             tools = list((await client.list_tools()).tools)
             # No prompts capability until the environment has a workflow with params.
             prompts = list((await client.list_prompts()).prompts) if client.server_capabilities.prompts else []
+            # A component's URI names its line, not its content: what it serves may have changed with the revision.
+            read: dict[str, ReadResourceResult] = {}
             for tool in tools:
                 uri = resource_uri(tool)
-                if uri and uri not in self._resources:
-                    self._resources[uri] = await client.read_resource(uri)
+                if uri and uri not in read:
+                    read[uri] = await client.read_resource(uri)
+            self._resources.update(read)
         snapshot = Snapshot(tools=tools, prompts=prompts)
         if self._snapshot is not None and self._snapshot.key() == snapshot.key():
             return

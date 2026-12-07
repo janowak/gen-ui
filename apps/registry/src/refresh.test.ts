@@ -5,9 +5,8 @@ import { createRegistryApp, type Refresher, type Store } from "./app.js";
 import { loadAssets, testDatabase } from "./testing.js";
 
 const html = (label: string) => `<!doctype html><html><body>${label}</body></html>`;
-const rating = (version: string) => ({
+const rating = () => ({
   name: "rating",
-  version,
   description: "Ask for a star rating.",
   props: { type: "object", properties: {} },
   tools: [],
@@ -73,15 +72,13 @@ beforeEach(async () => {
 describe("revisions", () => {
   it("bump on every change to what an environment serves, not on a re-run publish", async () => {
     const start = await revision();
-    await store.publish(acme, rating("1.0.0"), html("v1"));
+    await store.publish(acme, rating(), html("v1"));
     expect(await revision()).toBe(start + 1);
-    await store.publish(acme, rating("1.0.0"), html("v1")); // CI re-run: prod already serves it
-    expect(await revision()).toBe(start + 1);
-    await expect(store.publish(acme, rating("1.0.0"), html("changed"))).rejects.toThrow(/immutable/);
+    await store.publish(acme, rating(), html("v1")); // CI re-run: prod already serves it
     expect(await revision()).toBe(start + 1);
 
     const staging = await revision("staging");
-    await store.deployVersion(acme, "rating", "1.0.0", "staging");
+    await store.deployVersion(acme, "rating", "1.1", "staging");
     expect(await revision("staging")).toBe(staging + 1);
     expect(await revision()).toBe(start + 1);
 
@@ -116,7 +113,7 @@ describe("refresh URLs", () => {
     expect(set.status).toBe(200);
     expect(await set.json()).toMatchObject({ name: "prod", refreshUrl, lastRefresh: null, path: `/w/acme/mcp` });
 
-    const published = await call("POST", "/v1/components", admin, { manifest: rating("1.1.0"), html: html("v1.1") });
+    const published = await call("POST", "/v1/components", admin, { manifest: rating(), html: html("v1.1") });
     expect(published.status).toBe(201);
     await refresher.idle();
     expect(received).toEqual([{ type: "app-mcp.refresh", environment: "prod", revision: await revision() }]);
@@ -127,7 +124,7 @@ describe("refresh URLs", () => {
     expect(received.at(-1)).toEqual({ type: "app-mcp.refresh", environment: "prod", revision: await revision() });
 
     // Another environment's change doesn't reach prod's server.
-    await store.deployVersion(acme, "rating", "1.1.0", "staging");
+    await store.deployVersion(acme, "rating", "1.2", "staging");
     await refresher.idle();
     expect(received).toHaveLength(2);
 

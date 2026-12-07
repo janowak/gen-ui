@@ -1,4 +1,4 @@
-# Cloudflare static assets headers (LANDING-DEPLOY-PLAN.md §4). HTML keeps the default: revalidate by ETag.
+# Cloudflare static assets headers. HTML keeps the default: revalidate by ETag.
 
 /assets/*
   Cache-Control: public, max-age=31536000, immutable

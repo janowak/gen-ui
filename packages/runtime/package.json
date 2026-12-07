@@ -41,6 +41,7 @@
   },
   "dependencies": {
     "@app-mcp/format": "workspace:^",
+    "@app-mcp/kit": "workspace:^",
     "@app-mcp/ui": "workspace:^",
     "@hono/node-server": "^2.1.5",
     "@modelcontextprotocol/ext-apps": "^2.0.3",

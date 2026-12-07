@@ -1,3 +1,4 @@
+import { directoryFiles } from "./files-node.js";
 import { fileAssetStore } from "./static-assets-node.js";
 import { hostViews } from "./views.js";
 import { fetchClientMetadataResource } from "@better-auth/cimd/node";
@@ -22,6 +23,7 @@ const assets = await hostViews(await loadAssets(), staticHosting);
 const { app, store } = createRegistryApp(db, {
   assets,
   staticHosting,
+  files: directoryFiles(process.env.APP_MCP_FILES_DIR ?? `${DATABASE}.files`),
   allowPrivateWebhooks: process.env.APP_MCP_ALLOW_PRIVATE_WEBHOOKS === "1",
   baseURL: config.baseURL,
   // Self-hosted: no caps. APP_MCP_MODE=hosted (local development of the cloud) gets the cloud's.
@@ -44,7 +46,7 @@ enableManagement(app, db, store, config, { assets, fetchClientMetadataResource }
 
 serve({ fetch: app.fetch, port: PORT }, () =>
   console.log(
-    `app-mcp registry on ${config.baseURL} (db: ${DATABASE})\n  MCP for Claude / ChatGPT: ${config.baseURL}/mcp\n` +
+    `app-mcp registry on ${config.baseURL} (db: ${DATABASE}, files: ${process.env.APP_MCP_FILES_DIR ?? `${DATABASE}.files`})\n  MCP for Claude / ChatGPT: ${config.baseURL}/mcp\n` +
       `  End-user MCP (public unless an admin turns it off; server token for data tools): ${config.baseURL}/w/<workspace slug>/mcp`,
   ),
 );

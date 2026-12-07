@@ -2,9 +2,61 @@ import { createHash } from "node:crypto";
 import { parse, type DefaultTreeAdapterMap } from "parse5";
 import type { UiDocument } from "@app-mcp/runtime";
 
+/**
+ * The public files views load. Two kinds of key: content-addressed JS/CSS, which never change, and
+ * pointers, which a publish overwrites.
+ */
 export interface StaticAssetStore {
   put(key: string, body: Uint8Array, contentType: string): Promise<void>;
   get(key: string): Promise<{ body: Uint8Array; contentType: string } | undefined>;
+  delete(key: string): Promise<void>;
+}
+
+/** `<sha256>.js|css`: a bundle's script or stylesheet, cached for good. */
+export const IMMUTABLE_ASSET = /^[a-f0-9]{64}\.(js|css)$/;
+/** `p/<workspace id>/<environment>/<component>/<line>.js`: what a line serves in an environment right now. */
+export const POINTER_ASSET = /^p\/[a-f0-9-]{36}\/[a-z][a-z0-9]{0,14}\/[a-z][a-z0-9_]{1,40}\/[1-9]\d*\.js$/;
+
+export const pointerKey = (workspaceId: string, environment: string, name: string, line: number) =>
+  `p/${workspaceId}/${environment}/${name}/${line}.js`;
+
+/** How long browsers and the edge keep a pointer: a publish reaches every view within this. */
+export const POINTER_MAX_AGE = 60;
+
+/**
+ * `v/<hash>/<name>.js`: the `render_view` page's script and the modules parts share, from @app-mcp/kit.
+ * They import each other by name, so a build keeps its names under a directory named by its hash.
+ */
+export const VIEW_RUNTIME_ASSET = /^v\/[a-f0-9]{16}\/[A-Za-z0-9_-]+\.js$/;
+export const viewRuntimeKey = (hash: string, name: string) => `v/${hash}/${name}`;
+
+/** The name the view page's pointer is kept under: reserved, so no component has it. */
+export const VIEW_POINTER = { name: "view", line: 1 };
+
+export function assetKind(key: string): "immutable" | "pointer" | undefined {
+  return IMMUTABLE_ASSET.test(key) || VIEW_RUNTIME_ASSET.test(key) ? "immutable" : POINTER_ASSET.test(key) ? "pointer" : undefined;
+}
+
+const directory = (hosting: StaticHosting) => new URL(hosting.baseURL.endsWith("/") ? hosting.baseURL : `${hosting.baseURL}/`);
+
+/**
+ * The pointer of a line: a script that writes the line's current document, whose scripts and styles are
+ * content-addressed files. One small file switches them all together.
+ */
+export const pointerScript = (html: string) => `document.open();document.write(${JSON.stringify(html)});document.close();\n`;
+
+/**
+ * What hosts get for a line's `ui://` resource: a document that only loads the line's pointer. It is the
+ * same for every revision of the line, so a copy a host keeps never goes stale.
+ */
+export function loaderShell(hosting: StaticHosting, key: string): string {
+  const url = escape(new URL(key, directory(hosting)).href);
+  return `<!doctype html><html><head><meta charset="utf-8"><script src="${url}" crossorigin="anonymous"></script></head><body></body></html>`;
+}
+
+/** Points a line at a document: every view on the line shows it within `POINTER_MAX_AGE`. */
+export async function writePointer(hosting: StaticHosting, key: string, html: string): Promise<void> {
+  await hosting.store.put(key, new TextEncoder().encode(pointerScript(html)), "text/javascript; charset=utf-8");
 }
 
 export interface StaticHosting {
@@ -18,7 +70,7 @@ const escape = (value: string) => value.replaceAll("&", "&amp;").replaceAll('"',
 
 /** Move executable inline scripts and styles to immutable objects without changing their bytes. */
 export async function externalize(html: string, hosting: StaticHosting): Promise<UiDocument> {
-  const base = new URL(hosting.baseURL.endsWith("/") ? hosting.baseURL : `${hosting.baseURL}/`);
+  const base = directory(hosting);
   if (!["https:", "http:"].includes(base.protocol) || base.username || base.password || base.search || base.hash)
     throw new Error("Static asset URL must be an http(s) directory URL without credentials, query or fragment");
   const edits: { start: number; end: number; text: string }[] = [];
@@ -71,10 +123,24 @@ export async function externalize(html: string, hosting: StaticHosting): Promise
   return { html, ...(uploads.size ? { _meta: { ui: { csp: { resourceDomains: [base.origin] } } } } : {}) };
 }
 
-export function assetHeaders(contentType: string): Record<string, string> {
+/** Stores a part's module or stylesheet under its content hash and returns the key. */
+export async function putPartFile(hosting: StaticHosting, source: string, kind: "js" | "css"): Promise<string> {
+  const key = `${digest(source)}.${kind}`;
+  await hosting.store.put(
+    key,
+    new TextEncoder().encode(source),
+    kind === "js" ? "text/javascript; charset=utf-8" : "text/css; charset=utf-8",
+  );
+  return key;
+}
+
+/** The absolute URL of an asset key. */
+export const assetURL = (hosting: StaticHosting, key: string) => new URL(key, directory(hosting)).href;
+
+export function assetHeaders(contentType: string, kind: "immutable" | "pointer" = "immutable"): Record<string, string> {
   return {
     "Content-Type": contentType,
-    "Cache-Control": "public, max-age=31536000, immutable",
+    "Cache-Control": kind === "immutable" ? "public, max-age=31536000, immutable" : `public, max-age=${POINTER_MAX_AGE}`,
     "Access-Control-Allow-Origin": "*",
     "Cross-Origin-Resource-Policy": "cross-origin",
     "X-Content-Type-Options": "nosniff",

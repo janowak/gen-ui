@@ -1,6 +1,6 @@
 # app-mcp
 
-Forms, charts and custom components for MCP Apps, with built-in loading patterns, served by app-mcp's MCP and forwarded from your MCP server through a thin SDK. A runtime registry keeps the versions, theme, instructions and workflows each environment (prod, staging, …) serves. See [V1-PLAN.md](V1-PLAN.md) for the product plan.
+Forms, charts and custom components for MCP Apps, with built-in loading patterns, served by app-mcp's MCP and forwarded from your MCP server through a thin SDK. A runtime registry keeps the versions, theme, instructions and workflows each environment (prod, staging, …) serves.
 
 ## Packages
 
@@ -13,12 +13,13 @@ Forms, charts and custom components for MCP Apps, with built-in loading patterns
 | `packages/sdk-python` | `app-mcp-sdk`: the same adapter for Python MCP servers (`connect_app_mcp`, `mount_app_mcp`) |
 | `packages/cli` | `app-mcp` CLI: serve (a local MCP) / dev / publish (components and workflows, to an environment) / list / env / theme / workflow / instructions / token |
 | `packages/runtime` | `@app-mcp/runtime`: app-mcp's end-user tools on an MCP server (`mountAppMcp`: forms, charts, components and workflow prompts from a `CatalogSource`). Used by the registry and by `app-mcp serve` (`@app-mcp/runtime/serve`); `@app-mcp/runtime/local` reads component dirs and workflow files |
-| `apps/registry` | app-mcp server: the registry (HTTP API with workspaces, scoped tokens, immutable versions, environments with their own theme, instructions and workflows), the admin MCP at `/mcp`, and the end-user MCP at `/w/<workspace>/mcp` and `/w/<workspace>/<environment>/mcp` (on `@app-mcp/runtime`). Runs on Node with SQLite (local, Docker) or on Cloudflare Workers with D1 (app-mcp cloud) |
+| `apps/registry` | app-mcp server: the registry (HTTP API with workspaces, scoped tokens, versions the registry assigns, environments with their own theme, instructions and workflows), the admin MCP at `/mcp`, and the end-user MCP at `/w/<workspace>/mcp` and `/w/<workspace>/<environment>/mcp` (on `@app-mcp/runtime`). Runs on Node with SQLite (local, Docker) or on Cloudflare Workers with D1 (app-mcp cloud) |
 | `apps/demo` | Example "company" MCP server with mock tools, using the SDK |
 | `apps/playground` | Minimal local MCP Apps host for developing views |
 | `apps/site` | Landing page (static, Vite + Tailwind on the views' shadcn theme from `@app-mcp/ui/styles.css`): `pnpm --filter @app-mcp/site dev` on http://localhost:5180 |
 | `packages/kit` | `@app-mcp/kit`: build custom components. `defineComponent` + `mount` runtime, and the `appMcp()` Vite plugin |
 | `examples/rating` | Custom component (vanilla TS on `@app-mcp/kit`) published through the registry, with workflows next to it in `workflows/` |
+| `examples/parts` | Five parts for `render_view` (header, columns, stat, accordion, key_values): pieces the model composes into one page |
 | `examples/wrapped` | AI Wrapped demo: `render_wrapped` shows a Wrapped-style card deck about the user's year with AI. Share links carry the cards in the URL fragment and open on the site's static `/wrapped/` page (the same bundle), so nothing is stored |
 | `examples/roast-my-github` | "Roast my GitHub" demo component: a roast card from public GitHub stats (`github_roast_stats` on the demo server), with roast harder / be nicer and a share link that opens the card on the site's `/roast` page. The card travels in the link's fragment, so nothing is stored |
 
@@ -40,13 +41,13 @@ Then use it from one of these:
 - **Your own MCP server, through `@app-mcp/sdk`:** `connectAppMcp({ url: "http://localhost:4100/mcp", token: "local" })`. The demo company server does this by default: `pnpm --filter @app-mcp/demo start` serves it on http://localhost:3001/mcp.
 
 What `serve` does:
-- **Reloads on save.** Components with a `vite.config` are rebuilt; theme, instructions and workflow files are re-read. Connected clients get `list_changed` and the new tools. A rebuilt component gets a new `ui://` URI, and earlier versions keep loading for old messages.
+- **Reloads on save.** Components with a `vite.config` are rebuilt; theme, instructions and workflow files are re-read. Connected clients get `list_changed` and the new tools. A rebuilt component gets a new `ui://` URI (files have no versions, so the URI names the bundle's hash), and earlier builds keep loading for old messages.
 - **Two modes**, as on the registry:
   - Without a token (Claude talking to it directly), it only renders: forms that call tools are rejected, and form values go back to the conversation.
   - With any token (`@app-mcp/sdk`), views call your server's tools.
 - **Keeps serving.** A component or file that doesn't load is reported and skipped.
 
-Flags: `--theme`, `--instructions`, `--port`, `--host`, `--stdio`, `--suffix`, `--refresh-url`, `--no-build` (`app-mcp --help`). Plan and status: [DEV-SERVE-PLAN.md](DEV-SERVE-PLAN.md).
+Flags: `--theme`, `--instructions`, `--port`, `--host`, `--stdio`, `--suffix`, `--refresh-url`, `--no-build` (`app-mcp --help`).
 
 **With the registry** (workspaces, environments, publishing): start it with `pnpm --filter @app-mcp/registry start` (http://localhost:4000; first start prints an admin token). Create a server token with `app-mcp token server demo`. Then point the demo at it in `.env.local` (gitignored):
 - `APP_MCP_MCP_URL`: `http://localhost:4000/w/<workspace slug>/mcp` for prod, `…/w/<workspace slug>/<environment>/mcp` for another environment.
@@ -54,16 +55,17 @@ Flags: `--theme`, `--instructions`, `--port`, `--host`, `--stdio`, `--suffix`, `
 
 **In a worktree** (several agents, or you, running the stack side by side): run `pnpm dev:setup` in it.
 - **Ports:** it picks a free block for the worktree: registry 40000+10n, then serve, demo, playground and site on the next four ports.
-- **Database and data:** the registry gets its own SQLite file, seeded with a workspace, a password user, `examples/rating` and `examples/roast-my-github`.
+- **Database and data:** the registry gets its own SQLite file, seeded with a workspace, a password user, `examples/rating`, `examples/wrapped`, `examples/roast-my-github` and the parts in `examples/parts`.
 - **Config:** everything that differs goes in `.env.worktree`, which the registry, the demo and `pnpm app-mcp` load after `.env.local`. Claude Code copies `.env.local` into the worktrees it creates (`.worktreeinclude`); setup copies it for `git worktree add`.
-- **Services:** `.claude/launch.json` gets the worktree's ports, so services start by name as usual.
 - **Not in worktrees:** wrangler, tunnels and deploys. `pnpm test` covers D1. The deploy scripts refuse to run outside the main checkout.
 
-In the main checkout, `pnpm dev:setup` only installs and builds. Agents follow `.claude/skills/worktree`.
+In the main checkout, `pnpm dev:setup` only installs and builds.
 
 ## Database and migrations
 
-The registry runs on SQLite either way: a file through `node:sqlite` on Node, or Cloudflare D1 on Workers. Both use the same SQL through one async interface (`apps/registry/src/db.ts`). D1 has no interactive transactions, so writes that belong together run in one atomic `batch`.
+The database keeps accounts and access: workspaces, members, tokens, invites, environments and their refresh URLs. What's published and served is kept as files (see [Registry files](#registry-files)).
+
+It is SQLite either way: a file through `node:sqlite` on Node, or Cloudflare D1 on Workers. Both use the same SQL through one async interface (`apps/registry/src/db.ts`). D1 has no interactive transactions, so writes that belong together run in one atomic `batch`.
 
 - **Schema:** numbered files in `apps/registry/migrations/`. Change it by adding a file; never edit one that has been applied.
   - **Node:** applies new files at startup.
@@ -127,7 +129,7 @@ Fill in `registry.env` before starting; the logs show the admin token printed at
 
 ## Registry and environments
 
-app-mcp is a runtime registry, not a release manager. Each workspace has environments: `prod` always exists, and admins add the others. An environment serves exactly what was last published or saved to it (component versions, its theme, its instructions and workflows), and nothing moves between environments on its own. There is no promote or rollback: to go back, publish the older version again.
+app-mcp is a runtime registry, not a release manager. Each workspace has environments: `prod` always exists, and admins add the others. An environment serves exactly what was last published or saved to it (component versions, its theme, its instructions and workflows), and nothing moves between environments on its own. There is no promote or rollback: to go back, pin the environment to an earlier revision (`app-mcp publish rating@3.13 --env prod`) or publish a fix.
 
 ```bash
 export APP_MCP_URL=http://localhost:4000
@@ -145,11 +147,8 @@ APP_MCP_TOKEN=<admin> app-mcp theme theme.json --env staging               # sta
 APP_MCP_TOKEN=<admin> app-mcp instructions instructions.md --env staging  # staging's MCP instructions
 ```
 
-- Versions are immutable: one version, one bundle. They don't have to increase.
-- Re-publishing the same version with the same bundle and manifest is a no-op, so CI jobs can be re-run. Different content under an existing version is rejected; publish `<name>@<version>` to serve an existing version in another environment.
-- A breaking props change (a removed prop or a newly required one) against what the environment served before is a warning, not an error.
 - `--json` prints the registry's response, for scripts.
-- `remove` stops serving a component in an environment. Its versions stay published, so `publish <name>@<version>` serves one again and old messages keep rendering.
+- `remove` stops offering a component in an environment: its tool goes away. Its versions stay published, so `publish <name>@<version>` serves one again, and messages already rendered keep loading their line.
 - Built-in forms and charts (`render_form`, `render_chart`) are on in every environment until an admin turns them off (`env set --built-ins off`, or the switch under `manage_components`).
 - The CLI talks to app-mcp cloud (`https://api.app-mcp.com`) unless `--url` or `APP_MCP_URL` names another registry. Publish tokens can also run `list` and `env list`.
 - On your own machine, `app-mcp login` replaces the tokens above: it opens the registry's `/cli` page, you click Allow, and the CLI keeps a token for you in `~/.config/app-mcp/credentials.json` (per registry URL). It is not tied to a workspace: it reaches every workspace you're in, with your role there read on every request (admins do everything, members read). Each request names its workspace: `--workspace` (or `APP_MCP_WORKSPACE`), else the one `app-mcp use <workspace>` picked, which starts as the one you used last. With a single workspace, nothing needs naming. The CLI never follows the console's active workspace, so switching in the browser doesn't move where a terminal publishes. `app-mcp workspaces` lists them; `--token` and `APP_MCP_TOKEN` win over the saved token, so CI keeps using publish tokens, which stay bound to their workspace. `app-mcp whoami` prints who you are and the workspace with its admin link and end-user MCP; `app-mcp logout` revokes the token.
@@ -196,15 +195,54 @@ jobs:
           APP_MCP_TOKEN: ${{ secrets.APP_MCP_TOKEN }}
           APP_MCP_ENV: ${{ vars.APP_MCP_ENV }}
 ```
-- A published component is `app-mcp.component.json` (name, version, description, JSON Schema `props`, `tools` it calls) plus a single-file HTML bundle. With `@app-mcp/kit`, both are generated into `dist/`; a hand-written manifest next to the sources also works.
+- A published component is `app-mcp.component.json` (name, description, JSON Schema `props`, `tools` it calls) plus a single-file HTML bundle. With `@app-mcp/kit`, both are generated into `dist/`; a hand-written manifest next to the sources also works.
+
+## Versions and lines
+
+Nobody sets a version: the registry assigns `<line>.<revision>`, like `3.14`.
+
+- **A compatible build is the next revision of its line.** A component's `ui://` URI names its line (`ui://app-mcp/c/rating/3`), not a build, so every message rendered on the line shows the newest revision: new messages and old ones update together.
+- **A breaking build opens the next line.** New messages use it; messages rendered on older lines stay on them, with the data they were rendered with. The registry sees two kinds of break: a props change (a removed prop, or a newly required one) and a new allowed domain in `csp` (hosts get those with the line's document and may keep them). The publish says why a line was opened.
+- **`--new-line`** opens a line for a break the registry can't see: changed behaviour, or a different shape of tool results.
+- **`--line <n>`** publishes a fix to an older line, whatever the change, and leaves the line new messages use alone. A break is reported, not refused.
+- **The same bundle and manifest again is the version it already has**, so CI jobs can be re-run and the same build gets the same version in every environment.
+- **`publish <name>@<version>`** points an environment at a published version: to serve it elsewhere, or to go back. The next publish moves the environment forward again.
+
+```bash
+app-mcp publish examples/rating                 # 1.1, then 1.2, 1.3… while it stays compatible
+app-mcp publish examples/rating                 # a prop was removed: 2.1. Messages rendered on line 1 stay on 1.3
+app-mcp publish examples/rating --line 1        # a fix for those messages: 1.4
+app-mcp publish rating@2.1 --env staging        # staging serves 2.1, no rebuild
+```
+
+## Registry files
+
+What's published and served is a set of files, written by the registry and read whole:
+
+| File | What | Changes |
+|---|---|---|
+| `w/<workspace>/bundles/<hash>.json` | A bundle's HTML and its CSP metadata, by content hash | Never |
+| `w/<workspace>/components/<name>.json` | The component's log: one record per version (version, hash, manifest, time) | Records are only added |
+| `w/<workspace>/environments/<env>.json` | The environment's catalog: every line it serves of every component, its theme, instructions, workflows, and its revision | On every change to what it serves |
+
+- **Where:** `APP_MCP_FILES_DIR` on Node (default `<APP_MCP_DB>.files`; back it up with the database), the asset bucket under `registry/` on Cloudflare, memory when a registry is embedded without `files`.
+- **Order of a publish:** the bundle, then the log, then the catalog, then the line's public pointer (below). A publish that fails midway leaves files nothing points at, never a half-published environment; running it again finishes it.
+- **Concurrent writers:** logs and catalogs are written only if they are still as they were read (an ETag check); the loser reads again and retries. On disk this is checked inside the one registry process that owns the directory.
+- **The revision** in the catalog is what `/w/<workspace>/revision` answers, with an ETag: `@app-mcp/sdk` sends the revision it has and gets an empty 304 back until something changed.
 
 ## Static resource hosting
 
-Publishing uploads all JS/CSS objects before activating an immutable component version. The registry stores the small HTML shell and its MCP CSP metadata together. Current resources, historical versions, previews, built-ins and SDK forwarding preserve that metadata. Asset URLs use full SHA-256 hashes, and shells include subresource integrity checks; JSON script data stays inline. Existing component builds and inline versions remain compatible. Images/fonts embedded in scripts or styles are cached with those files; separate asset builds/code splitting are not required or supported by this publishing format yet.
+Publishing moves a bundle's scripts and styles into files named by their full SHA-256 hash, cached for a year, and keeps the small HTML shell that links them, with subresource integrity checks; JSON script data stays inline. Images/fonts embedded in scripts or styles are cached with those files; separate asset builds/code splitting are not required or supported by this publishing format yet.
+
+Hosts never get that shell directly. A line's `ui://` resource is a loader: a document with one script tag, the same for every revision of the line, so a copy a host keeps is never stale. The script is the line's pointer, `p/<workspace id>/<environment>/<component>/<line>.js` next to the hashed files, which writes the line's current shell into the view. A publish overwrites the pointer, so the scripts and styles of a view switch together. Pointers are cached for 60 seconds: that is how long a publish takes to reach every view, old messages included.
+
+Without static hosting (a registry embedded without `staticHosting`), a line's resource is its current bundle, inline, and an update shows when the host reads the resource again.
+
+The CSP metadata of a line travels with its loader. Previews, built-ins and SDK forwarding preserve it.
 
 On Node, `APP_MCP_ASSET_DIR` defaults to `<APP_MCP_DB>.assets`; `APP_MCP_ASSET_URL` defaults to `<APP_MCP_PUBLIC_URL>/assets/`. Set it to a dedicated hostname or CDN URL routed to the registry's asset directory path. Serving uses CORS for anonymous module/font loading, explicit MIME types and immutable caching; no authentication is required for assets. Embedded registries can supply `staticHosting: { baseURL, store }` and prepare their built-ins with `hostViews`.
 
-Keep asset URLs and old objects available indefinitely for old conversations and rollback; changing the configured URL does not rewrite previous releases (publish a new version to adopt a new URL). Never include secrets or user data in static files, even in a private workspace. A failed publish may leave unreferenced content-addressed objects, but never activates a partial release. There is no automatic garbage collection.
+Keep asset URLs and old objects available indefinitely for old conversations and for going back to a version; changing the configured URL does not rewrite what's published (publish again to adopt a new URL). Never include secrets or user data in static files, even in a private workspace. A failed publish may leave unreferenced content-addressed objects, but never serves a partial one. There is no automatic garbage collection.
 
 ## Build a component
 
@@ -215,7 +253,7 @@ Start one outside this repo with `npx @app-mcp/cli init my_poll`: a vanilla Type
 ```ts
 // src/component.ts: props validate in the view and publish as the tool's JSON Schema
 export default defineComponent({
-  name: "rating", version: "1.2.0", title: "Star rating",
+  name: "rating", title: "Star rating",
   description: "Ask the user to rate something…",          // what the model reads
   props: z.object({ question: z.string(), max: z.number().int().min(3).max(10).optional() }),
   tools: ["save_rating"],                                   // tools it calls on the company's server
@@ -239,7 +277,7 @@ Render it with `mount(component, render)`. `render` gets the same live context o
 - Claude and other MCP Apps hosts: `localStorage` in the view's sandbox, this browser only, swept after ~30 days.
 - Storage blocked: memory, until the host renders the message again.
 
-`persistence` says which applies. Which of these hold on each real host is checked in the M0 spike ([VIEW-STATE-PLAN.md](VIEW-STATE-PLAN.md) §7–8). Data that must hold (answered once, across devices) belongs in your own tool, keyed by `viewId`. React views use the same state through `useViewState` from `@app-mcp/kit/react`.
+`persistence` says which applies. Data that must hold (answered once, across devices) belongs in your own tool, keyed by `viewId`. React views use the same state through `useViewState` from `@app-mcp/kit/react`.
 
 Host styles (`--color-*`, `--font-*`, dark mode) and the workspace theme (`--app-mcp-primary`, `--app-mcp-accent`, `--app-mcp-radius`, `--app-mcp-chart-1..5`) are applied to the document for you. In `vite.config.ts`, `plugins: [appMcp()]` from `@app-mcp/kit/vite` inlines everything into one HTML file, checks the 25 MB build budget and generates the manifest. Publishing extracts executable inline scripts and styles into content-addressed static files, leaving an HTML shell with `<script>`/`<link>` references. Local development keeps the self-contained HTML. Then `app-mcp publish .`.
 
@@ -252,6 +290,31 @@ Host styles (`--color-*`, `--font-*`, dark mode) and the workspace theme (`--app
 - **Live reload:** saving any file re-renders the view with the same props and view id.
 
 To try it in a real host, run `app-mcp serve` in the component directory and add http://localhost:4100/mcp to Claude (see [Run locally](#run-locally)). The component is rebuilt on save, and the host gets the new version without reconnecting.
+
+## Views and parts
+
+A component tool shows one fixed view. A **view** is a page the model composes itself, top to bottom, from the workspace's **parts**: a header, a row of stats, an accordion of details, a rating. Each environment has one `render_view` tool whose description lists every part it serves with its props, so the model can build a page no single component was made for.
+
+```jsonc
+// render_view arguments, as the model writes them
+{
+  "title": "Order #1042",
+  "parts": [
+    { "component": "header", "props": { "title": "Standing desk, oak", "badge": "Shipped", "tone": "good" } },
+    { "component": "columns", "children": [
+      { "component": "stat", "props": { "label": "Total", "value": "€ 649.00" } },
+      { "component": "stat", "props": { "label": "Items", "value": "2" } }
+    ] }
+  ]
+}
+```
+
+- **Strict.** Only parts exist: no free text or HTML, so every word is in a part's props. `render_view` checks every part and its props before anything is shown; a part the environment doesn't serve or props that don't fit return an error listing each problem, so the model fixes the call and tries again.
+- **A part is a component** with `surfaces: ["part"]` and a `src/part.ts` (`definePart`, or `reactPart` from `@app-mcp/kit/react`). It needs no index.html and takes no tool slot; `["tool", "part"]` keeps its own `render_<name>` tool too. `children: true` lets it hold other parts. See [`packages/kit`](packages/kit/README.md#parts-and-views) and [`examples/parts`](examples/parts).
+- **Publish** as any component: `app-mcp publish examples/parts/stat`. The part's module and styles go with it; `render_view` appears once an environment serves a part. `app-mcp serve` serves views locally too. `view` is a reserved name.
+- **One page per environment.** `render_view`'s `ui://` resource never changes: it loads a pointer listing the environment's current parts, rewritten on every publish and removal, and the shared runtime (kit, zod, React) that parts import, so ten React parts load React once.
+- **Old messages follow the newest parts.** A re-rendered view loads the current version of each part, not the one it was made with. After a breaking prop change an old message shows the "invalid props" note for that part; a removed part shows "there is no part".
+- **Needs static hosting.** A registry without it refuses a part with a 400.
 
 ## Management in Claude / ChatGPT
 
@@ -337,7 +400,7 @@ The call carries only the environment and its revision, and reaches one instance
 
 Python: `app_mcp = connect_app_mcp(url, token)`, then `mount_app_mcp(server, app_mcp)`. See [packages/sdk-python](packages/sdk-python/README.md).
 
-- **Fast, not offline.** `tools/list` is answered from memory, and `ui://` resources are content-hashed, so each is fetched once. Calls always go to app-mcp. When app-mcp is down, they return "app-mcp is unavailable right now, try again shortly.", and the model tells the user.
+- **Fast, not offline.** `tools/list` is answered from memory, and so are the `ui://` resources its tools render into; both are read again when the environment's revision changes. Calls always go to app-mcp. When app-mcp is down, they return "app-mcp is unavailable right now, try again shortly.", and the model tells the user.
 - **Cloud or self-hosted.** In app-mcp's cloud, app-mcp sees what the model passes to its tools (form specs, pre-filled values, inline chart rows), never your own tool calls or results. If that matters, run the app-mcp server yourself: it's the same image.
 
 - **Submit tools** return `{ ok: true, message?, result? }` or `{ ok: false, fieldErrors?, formError? }` in `structuredContent`.
