@@ -1,6 +1,6 @@
 {
   "name": "@app-mcp/sdk",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Serve app-mcp forms, charts, views and components from your own MCP server",
   "type": "module",
   "license": "MIT",

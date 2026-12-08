@@ -1,6 +1,6 @@
 {
   "name": "@app-mcp/runtime",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "app-mcp runtime: environment manifests, local serving and publishing into registry files",
   "type": "module",
   "license": "MIT",
