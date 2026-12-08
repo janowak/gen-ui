@@ -11,6 +11,7 @@ import {
 } from "@app-mcp/format";
 import type { UiDocument, ViewBundle, ViewName } from "@app-mcp/runtime";
 import {
+  manifestKey,
   PublishError,
   Publisher,
   type ComponentSummary,
@@ -708,6 +709,21 @@ export class Store {
 
   manifest(workspaceId: string, environment: string): Promise<EnvironmentManifest> {
     return this.publisher(workspaceId).manifest(environment);
+  }
+
+  /**
+   * Writes the manifest of every environment that has none: environments from before manifests were
+   * published get theirs on the next start instead of waiting for a publish. Returns how many it wrote.
+   */
+  async writeMissingManifests(): Promise<number> {
+    const rows = await this.db.all<{ workspace_id: string; name: string }>("SELECT workspace_id, name FROM environments");
+    let written = 0;
+    for (const { workspace_id: workspaceId, name } of rows) {
+      if (await this.hosting.store.get(manifestKey(workspaceId, name))) continue;
+      await this.publisher(workspaceId).writeManifest(name);
+      written++;
+    }
+    return written;
   }
 
   // Workflows: per environment, live in that environment on save.

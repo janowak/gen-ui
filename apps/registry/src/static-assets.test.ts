@@ -181,6 +181,15 @@ describe("static publishing and manifests", () => {
     expect((await instance.app.request(`/assets/${manifestKey(workspace, "staging")}`)).status).toBe(404);
   });
 
+  it("writes the manifests environments are missing, and only those", async () => {
+    const before = await readManifest(instance.app, workspace, "prod");
+    await storage.delete(manifestKey(workspace, "prod"));
+    expect((await instance.app.request(`/assets/${manifestKey(workspace, "prod")}`)).status).toBe(404);
+    expect(await instance.store.writeMissingManifests()).toBe(1);
+    expect(await readManifest(instance.app, workspace, "prod")).toEqual(before);
+    expect(await instance.store.writeMissingManifests()).toBe(0);
+  });
+
   it("keeps CSP on the built-in views", async () => {
     const served = await readManifest(instance.app, workspace);
     for (const name of ["render_form", "render_chart"]) {

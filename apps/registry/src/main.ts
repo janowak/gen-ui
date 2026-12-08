@@ -28,6 +28,9 @@ const { app, store } = createRegistryApp(db, {
   quotas: config.mode === "hosted" ? HOSTED_QUOTAS : undefined,
 });
 
+const backfilled = await store.writeMissingManifests();
+if (backfilled) console.log(`Wrote ${backfilled} missing environment manifest(s).`);
+
 // Self-host bootstrap: first start creates the workspace and prints an admin token once.
 // Hosted mode has none: everyone gets a personal workspace at first sign-in.
 if (config.mode === "self-hosted" && (await store.countWorkspaces()) === 0) {

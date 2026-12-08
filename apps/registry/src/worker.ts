@@ -25,6 +25,8 @@ interface Registry {
   refresher: Refresher;
   /** better-auth's setup and its one-time check of the D1 schema, which every auth request waits on. */
   ready: Promise<unknown>;
+  /** Writes the manifests environments don't have yet, once per isolate, off the request path. */
+  backfill: () => Promise<unknown>;
 }
 
 async function create(env: Env): Promise<Registry> {
@@ -58,7 +60,13 @@ async function create(env: Env): Promise<Registry> {
     rateLimits: { writes: env.WRITE_LIMITER },
   });
   const auth = enableAccounts(app, db, store, config, assets);
-  return { app, refresher, ready: auth.$context.then((context) => context.checkSchema?.()) };
+  let backfill: Promise<unknown> | undefined;
+  return {
+    app,
+    refresher,
+    ready: auth.$context.then((context) => context.checkSchema?.()),
+    backfill: () => (backfill ??= store.writeMissingManifests().catch((error) => console.error("Writing missing manifests failed", error))),
+  };
 }
 
 // One registry per isolate: the bindings and settings don't change between its requests.
@@ -74,6 +82,7 @@ export default {
     ctx.waitUntil(pendingRegistry.then((r) => r.ready));
     const registry = await pendingRegistry;
     await registry.ready;
+    ctx.waitUntil(registry.backfill());
     const response = await registry.app.fetch(request, env, ctx);
     // A change starts its refresh URL calls during the request: keep the isolate until they're done.
     ctx.waitUntil(registry.refresher.idle());
