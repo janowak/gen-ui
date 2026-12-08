@@ -1,32 +1,25 @@
 import {
-  Branding,
   ComponentManifest,
   DEFAULT_ENVIRONMENT,
   EnvironmentName,
-  MAX_BUNDLE_BYTES,
   MAX_PUBLISH_BYTES,
   MAX_ENVIRONMENT_INSTRUCTIONS,
-  MAX_ICON_BYTES,
   VERSION,
   Theme,
   Workflow,
 } from "@app-mcp/format";
+import { PublishError } from "@app-mcp/runtime/publish";
 import { Hono, type Context, type Next } from "hono";
 import { z } from "zod";
 import type { RegistryAppOptions } from "./app.js";
-import { RegistryError, type EnvironmentInfo, type Scope, type Store, type TokenInfo, type WorkspaceSummary } from "./store.js";
+import { RegistryError, type Scope, type Store, type TokenInfo, type WorkspaceSummary } from "./store.js";
 import { refreshUrlError } from "./url.js";
 
 /** Which token scopes may call what. Admin can do everything. */
 export const ALLOWED: Record<Scope, Scope[]> = {
-  server: ["server", "admin"],
   publish: ["publish", "admin"],
   admin: ["admin"],
 };
-
-/** Where an environment's end-user MCP lives: prod at the workspace's root path. */
-export const endUserPath = (slug: string, environment: string) =>
-  environment === DEFAULT_ENVIRONMENT ? `/w/${slug}/mcp` : `/w/${slug}/${environment}/mcp`;
 
 const denied = (required: Scope, got: Scope) => `Requires ${required === "admin" ? "an" : "a"} ${required} token (got ${got})`;
 
@@ -46,11 +39,13 @@ const DeployBody = z.object({ version: z.string().regex(VERSION, "<line>.<revisi
 const EnvironmentBody = z.object({ name: EnvironmentName });
 const EnvironmentSettingsBody = z.object({ refreshUrl: z.url().nullable().optional(), builtIns: z.boolean().optional() });
 const TokenBody = z.object({
-  scope: z.enum(["server", "publish", "admin"]),
+  scope: z.enum(["publish", "admin"]),
   name: z.string().min(1),
   environments: z.array(EnvironmentName).min(1).optional(),
 });
-const HostingBody = z.object({ enabled: z.boolean() });
+const Role = z.enum(["member", "admin"]);
+const InviteBody = z.object({ email: z.email(), role: Role.default("member") });
+const RoleBody = z.object({ role: Role });
 const InstructionsBody = z.object({ instructions: z.string().max(MAX_ENVIRONMENT_INSTRUCTIONS).nullable() });
 
 /** How a request made with a person token (`app-mcp login`) names its workspace: its id, address (slug) or name. */
@@ -59,23 +54,23 @@ export const WORKSPACE_HEADER = "x-app-mcp-workspace";
 /**
  * Who is calling, in one workspace. A workspace token (CI, servers) is bound to its workspace. A person
  * token reaches every workspace the person is in, with their role there read on every request: admins
- * get admin, members read-only.
+ * get admin, members publish.
  */
 type Caller = TokenInfo & { person?: { userId: string; workspaceName: string } };
 type Env = { Variables: { caller: Caller } };
 
 const bearer = (c: Context) => c.req.header("authorization")?.replace(/^Bearer\s+/i, "");
 
-/** Token-authenticated REST API used by CI (publish) and the CLI. Server tokens use the end-user MCP. */
-export function createApi(
-  store: Store,
-  options: Pick<RegistryAppOptions, "allowPrivateWebhooks" | "staticHosting" | "rateLimits"> = {},
-): Hono<Env> {
+/**
+ * Token-authenticated REST API used by CI (publish) and the CLI. Servers need no token: they read each
+ * environment's manifest from static hosting (`manifestUrl`).
+ */
+export function createApi(store: Store, options: Pick<RegistryAppOptions, "allowPrivateWebhooks" | "rateLimits"> = {}): Hono<Env> {
   const api = new Hono<Env>();
 
   /**
-   * The person's workspace a request names, or their only one. Never the console's active workspace: a
-   * switch in the browser mustn't move where a terminal publishes.
+   * The person's workspace a request names, or their only one. Never the active one a sign-in picked:
+   * that mustn't move where a terminal publishes.
    */
   async function personWorkspace(userId: string, named: string | undefined): Promise<WorkspaceSummary> {
     const workspaces = await store.listWorkspaces(userId);
@@ -107,7 +102,7 @@ export function createApi(
       return {
         id: person.id,
         workspaceId: workspace.id,
-        scope: workspace.role === "admin" ? "admin" : "server",
+        scope: workspace.role === "admin" ? "admin" : "publish",
         environments: null,
         person: { userId: person.userId, workspaceName: workspace.name },
       };
@@ -144,12 +139,10 @@ export function createApi(
   }
 
   /** What's served where: every token may read it, so `app-mcp list` works with the publish token that published. */
-  const anyToken = () => auth("server", ["server", "publish", "admin"]);
+  const anyToken = () => auth("publish");
 
   const body = async (c: Context<Env>) => c.req.json().catch(() => ({}));
   const ws = (c: Context<Env>) => c.get("caller").workspaceId;
-  /** The caller's workspace slug, for end-user MCP paths. */
-  const slug = async (c: Context<Env>) => (await store.workspace(ws(c)))!.slug;
 
   /** The environment a workflow, theme or instructions request targets: `?environment=`, default prod. */
   async function environment(c: Context<Env>): Promise<string> {
@@ -198,7 +191,7 @@ export function createApi(
       workspace,
       scope,
       ...(environments ? { environments } : {}),
-      path: endUserPath(workspace.slug, DEFAULT_ENVIRONMENT),
+      manifestUrl: store.manifestURL(workspaceId, DEFAULT_ENVIRONMENT),
       ...(workspaces ? { workspaces } : {}),
     });
   });
@@ -211,9 +204,8 @@ export function createApi(
     const { manifest, html, part, environment, line, newLine } = PublishBody.parse(await body(c));
     if (line !== undefined && newLine) throw new RegistryError(400, "Pass a line or newLine, not both");
     allowPublish(c, environment);
-    const limit = options.staticHosting ? MAX_PUBLISH_BYTES : MAX_BUNDLE_BYTES;
     const bytes = [html, part?.js, part?.css].reduce((sum, text) => sum + new TextEncoder().encode(text ?? "").byteLength, 0);
-    if (bytes > limit) throw new RegistryError(413, `Bundle exceeds ${limit} bytes`);
+    if (bytes > MAX_PUBLISH_BYTES) throw new RegistryError(413, `Bundle exceeds ${MAX_PUBLISH_BYTES} bytes`);
     if (html !== undefined && !/<html[\s>]/i.test(html)) throw new RegistryError(400, "Bundle must be a single-file HTML document");
     const result = await store.publish(ws(c), manifest, html, environment, { line, newLine, part });
     return c.json(result, result.created ? 201 : 200);
@@ -236,13 +228,8 @@ export function createApi(
     return c.json({ removed: name, environment });
   });
 
-  // Environments: each serves what was last published or saved to it, at its own end-user MCP.
-  const describe = (slug: string, info: EnvironmentInfo) => ({ ...info, path: endUserPath(slug, info.name) });
-
-  api.get("/environments", anyToken(), async (c) => {
-    const at = await slug(c);
-    return c.json({ environments: (await store.listEnvironmentInfo(ws(c))).map((info) => describe(at, info)) });
-  });
+  // Environments: each serves what was last published or saved to it, in its own manifest.
+  api.get("/environments", anyToken(), async (c) => c.json({ environments: await store.listEnvironmentInfo(ws(c)) }));
 
   // Admin: the company server's refresh endpoint (@app-mcp/sdk), called after every change to what the environment
   // serves, and whether the built-in render_form and render_chart are on. Settings left out stay as they are.
@@ -254,13 +241,13 @@ export function createApi(
     if (refreshUrl !== undefined) await store.setRefreshUrl(ws(c), name, refreshUrl);
     if (builtIns !== undefined) await store.setBuiltIns(ws(c), name, builtIns);
     await store.requireEnvironment(ws(c), name);
-    return c.json(describe(await slug(c), (await store.environment(ws(c), name))!));
+    return c.json((await store.environment(ws(c), name))!);
   });
 
   api.post("/environments", auth("admin"), async (c) => {
     const { name } = EnvironmentBody.parse(await body(c));
     await store.createEnvironment(ws(c), name);
-    return c.json({ name, path: endUserPath(await slug(c), name) }, 201);
+    return c.json((await store.environment(ws(c), name))!, 201);
   });
 
   api.delete("/environments/:name", auth("admin"), async (c) => {
@@ -268,7 +255,7 @@ export function createApi(
     return c.json({ deleted: c.req.param("name") });
   });
 
-  api.get("/workflows", auth("server"), async (c) => c.json({ workflows: await store.listWorkflows(ws(c), await environment(c)) }));
+  api.get("/workflows", anyToken(), async (c) => c.json({ workflows: await store.listWorkflows(ws(c), await environment(c)) }));
 
   // CI publishes workflows from the repo next to the components they use, with the same tokens.
   api.put("/workflows/:name", auth("publish"), async (c) => {
@@ -286,7 +273,7 @@ export function createApi(
     return c.json({ deleted: c.req.param("name") });
   });
 
-  api.get("/theme", auth("server"), async (c) => c.json({ theme: await store.getTheme(ws(c), await environment(c)) }));
+  api.get("/theme", anyToken(), async (c) => c.json({ theme: await store.getTheme(ws(c), await environment(c)) }));
 
   api.put("/theme", auth("admin"), async (c) => {
     const target = await environment(c);
@@ -296,8 +283,8 @@ export function createApi(
     return c.json({ environment: target, theme });
   });
 
-  // What the environment's MCP helps with; hosts get it with the workflows added.
-  api.get("/instructions", auth("server"), async (c) => {
+  // What the environment helps with; servers get it from the manifest with the workflows added.
+  api.get("/instructions", anyToken(), async (c) => {
     const target = await environment(c);
     return c.json({ environment: target, instructions: await store.getInstructions(ws(c), target) });
   });
@@ -309,44 +296,33 @@ export function createApi(
     return c.json({ environment: target, instructions: await store.getInstructions(ws(c), target) });
   });
 
-  // How the workspace's end-user MCP presents itself: title, description, website and icon.
-  api.get("/branding", auth("server"), async (c) => c.json(await store.branding(ws(c))));
+  // Admin: who publishes to the workspace. Members publish; admins also manage environments, tokens and members.
+  api.get("/members", auth("admin"), async (c) => c.json(await store.listMembers(ws(c))));
 
-  api.put("/branding", auth("admin"), async (c) => {
-    await store.setBranding(ws(c), Branding.parse(await body(c)));
-    return c.json(await store.branding(ws(c)));
+  // An invite waits for the email's first sign-in (a verified email: GitHub, Google, the company IdP).
+  api.post("/members", auth("admin"), async (c) => {
+    const { email, role } = InviteBody.parse(await body(c));
+    await store.invite(ws(c), email, role);
+    return c.json(await store.listMembers(ws(c)), 201);
   });
 
-  // The raw image as the body (PNG, JPEG, WebP or SVG); its format is read from the bytes.
-  api.put("/branding/icon", auth("admin"), async (c) => {
-    const bytes = new Uint8Array(await c.req.arrayBuffer());
-    if (!bytes.byteLength) throw new RegistryError(400, "Send the icon image as the request body");
-    if (bytes.byteLength > MAX_ICON_BYTES) throw new RegistryError(413, `The icon is over ${MAX_ICON_BYTES / 1000} KB`);
-    await store.setIcon(ws(c), bytes);
-    return c.json(await store.branding(ws(c)));
+  api.put("/members/:email", auth("admin"), async (c) => {
+    const { role } = RoleBody.parse(await body(c));
+    const member = await store.memberByEmail(ws(c), String(c.req.param("email")));
+    await store.setRole(ws(c), member.userId, role);
+    return c.json(await store.listMembers(ws(c)));
   });
 
-  api.delete("/branding/icon", auth("admin"), async (c) => {
-    await store.setIcon(ws(c), null);
-    return c.json(await store.branding(ws(c)));
+  // Removes a member, or cancels the invite of an email that hasn't signed in yet.
+  api.delete("/members/:email", auth("admin"), async (c) => {
+    const email = String(c.req.param("email"));
+    const { invites } = await store.listMembers(ws(c));
+    if (invites.some((invite) => invite.email === email.toLowerCase())) await store.cancelInvite(ws(c), email);
+    else await store.removeMember(ws(c), (await store.memberByEmail(ws(c), email)).userId);
+    return c.json(await store.listMembers(ws(c)));
   });
 
-  // Admin: serve the workspace's end-user MCP from the registry, for companies without their own MCP server.
-  const hosting = async (workspaceId: string) => {
-    const { slug } = (await store.workspace(workspaceId))!;
-    return {
-      hosted: await store.isHosted(workspaceId),
-      paths: Object.fromEntries((await store.listEnvironments(workspaceId)).map((name) => [name, endUserPath(slug, name)])),
-    };
-  };
-
-  api.get("/hosting", auth("admin"), async (c) => c.json(await hosting(ws(c))));
-
-  api.put("/hosting", auth("admin"), async (c) => {
-    const { enabled } = HostingBody.parse(await body(c));
-    await store.setHosted(ws(c), enabled);
-    return c.json(await hosting(ws(c)));
-  });
+  api.get("/tokens", auth("admin"), async (c) => c.json({ tokens: await store.listTokens(ws(c)) }));
 
   api.post("/tokens", auth("admin"), async (c) => {
     const { scope, name, environments } = TokenBody.parse(await body(c));
@@ -369,8 +345,15 @@ export function createApi(
     return c.json({ revoked: true });
   });
 
+  // CI using the token gets 401 from its next request.
+  api.delete("/tokens/:id", auth("admin"), async (c) => {
+    await store.revokeToken(ws(c), String(c.req.param("id")));
+    return c.json({ revoked: c.req.param("id") });
+  });
+
   api.onError((error, c) => {
-    if (error instanceof RegistryError) return c.json({ error: error.message }, error.status as 400);
+    // Publisher's refusals (quotas, unknown versions…) are PublishErrors; RegistryError is one too.
+    if (error instanceof PublishError) return c.json({ error: error.message }, error.status as 400);
     if (error instanceof z.ZodError) return c.json({ error: "Invalid request", issues: error.issues }, 400);
     console.error(error);
     return c.json({ error: "Internal error" }, 500);

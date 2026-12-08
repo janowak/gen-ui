@@ -142,22 +142,20 @@ npm run dev        # props form, theme and mock tools in a local host
 npm run serve      # a local MCP with this component: http://localhost:4100/mcp
 \`\`\`
 
-Publish it to your workspace. Sign in once through the browser, then publish:
+Publish it to a directory you host (no account), or to an app-mcp registry:
 
 \`\`\`bash
-npx app-mcp login
-npm run app-mcp:publish
+npm run app-mcp:publish -- --out ../app-mcp --base-url https://cdn.example.com/app-mcp/   # then upload ../app-mcp/public
+npx app-mcp login && npm run app-mcp:publish                                            # or: a registry
 \`\`\`
 
-In CI, set \`APP_MCP_TOKEN\` to a publish token instead (\`npx app-mcp token publish ci\`).
-
-Your workspace's MCP then offers \`render_${name}\`. The registry versions it as \`<line>.<revision>\`: a compatible build is the next revision, which messages already rendered pick up too; a breaking props change opens a new line; an unchanged build is a no-op.
+A server with \`@app-mcp/sdk\` mounted on the environment's manifest then offers \`render_${name}\`. Versions are \`<line>.<revision>\`: a compatible build is the next revision, which messages already rendered pick up too; a breaking props change opens a new line; an unchanged build is a no-op.
 
 Working with an AI coding agent? It reads \`AGENTS.md\`.
 `,
   "AGENTS.md": `# ${name}: an app-mcp component
 
-This directory is one app-mcp component: a small web view that an AI chat (Claude, ChatGPT) shows when the model calls the tool \`render_${name}\`. For setting up a whole project (sign-in, connecting an MCP server, workflows), run \`npx app-mcp guide\` and follow it.
+This directory is one app-mcp component: a small web view that an AI chat (Claude, ChatGPT) shows when the model calls the tool \`render_${name}\`. For setting up a whole project (where to publish, mounting it on an MCP server, workflows), run \`npx app-mcp guide\` and follow it.
 
 ## Files
 
@@ -169,7 +167,7 @@ This directory is one app-mcp component: a small web view that an AI chat (Claud
 
 - \`ctx.status\`: \`waiting\`, \`streaming\`, \`ready\`, \`error\` or \`cancelled\`. Render something for each; props are complete only when \`ready\`.
 - \`ctx.props\`: the validated props once ready. \`ctx.partial\`: incomplete props while the model is still writing them, for a preview.
-- \`ctx.tools.call(name, args)\`: calls a declared tool on the company's server and returns \`{ ok, data }\`. It returns \`{ ok: false, unavailable: true }\` where there are no data tools (the hosted connector, registry previews), so handle that.
+- \`ctx.tools.call(name, args)\`: calls a declared tool on the company's server and returns \`{ ok, data }\`. It returns \`{ ok: false, unavailable: true }\` where there are no data tools (\`app-mcp serve\`, previews), so handle that.
 - \`ctx.model.send(text)\`: posts a message as the user. \`ctx.model.update(text)\`: adds context for the model's next turn.
 - \`ctx.useState(initial)\`: state kept per rendered message, as \`[value, setValue, { restored }]\`. Wait for \`restored\` before acting on it.
 - Host colors and fonts arrive as CSS variables (\`--color-*\`, \`--font-*\`), the workspace theme as \`--app-mcp-primary\`, \`--app-mcp-accent\` and \`--app-mcp-radius\`. Use them with fallbacks so the view matches the chat in light and dark.
@@ -186,11 +184,10 @@ Fix every error before publishing. You can't see the view from a terminal: tell 
 ## Publish
 
 \`\`\`bash
-npx app-mcp whoami        # signed in? if not: npx app-mcp login (the person clicks Allow in the browser)
 npm run app-mcp:publish   # builds and publishes to prod; --env <name> for another environment
 \`\`\`
 
-Never ask the person to paste a token into the chat. Workflows (playbooks for the model) go next to the component as \`<name>.workflow.md\` and are published with it.
+It publishes where the project does: \`--out <dir>\` (or \`APP_MCP_OUT\`) for a directory the company hosts, else the registry (\`npx app-mcp whoami\` says whether you're signed in; \`npx app-mcp login\` has the person click Allow in the browser). Never ask the person to paste a token into the chat. Workflows (playbooks for the model) go next to the component as \`<name>.workflow.md\` and are published with it.
 `,
 });
 

@@ -121,7 +121,7 @@ const own = (key: string, make: () => string) => {
 own("APP_MCP_AUTH_SECRET", () => randomBytes(32).toString("hex"));
 own("APP_MCP_DEV_EMAIL", () => "dev@app-mcp.test");
 own("APP_MCP_DEV_PASSWORD", () => randomBytes(12).toString("base64url"));
-for (const key of ["APP_MCP_TOKEN", "APP_MCP_MCP_URL", "APP_MCP_MCP_TOKEN"]) if (previous[key]) values[key] = previous[key];
+for (const key of ["APP_MCP_TOKEN", "APP_MCP_MANIFEST_URL"]) if (previous[key]) values[key] = previous[key];
 
 function writeEnv() {
   const header = [
@@ -177,7 +177,7 @@ console.log(`
 Worktree ready (slot ${slot}). Start services by name from .claude/launch.json:
   registry    ${registryUrl}  (sign in with APP_MCP_DEV_EMAIL / APP_MCP_DEV_PASSWORD from .env.worktree or .env.local)
   serve       http://localhost:${ports.serve}/mcp
-  demo        ${demo}  (uses this registry: APP_MCP_MCP_URL)
+  demo        ${demo}  (serves this registry's prod manifest: APP_MCP_MANIFEST_URL)
   playground  http://localhost:${ports.playground}/?server=${demo}
   site        http://localhost:${ports.site}
 CLI against this registry: pnpm app-mcp <command>`);

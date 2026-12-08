@@ -1,11 +1,11 @@
 """app-mcp demo server in Python: the mock company tools of apps/demo plus mount_app_mcp.
 
-app-mcp's tools come from the registry's end-user MCP (a server token: `app-mcp token server demo`):
+app-mcp's tools come from an environment's manifest: `app-mcp env list` prints its URL, and
+`app-mcp serve` answers one locally at http://localhost:4100/manifest.json:
 
-    APP_MCP_MCP_URL=http://localhost:4000/w/<workspace>/mcp APP_MCP_MCP_TOKEN=... uv run python examples/demo_server.py
+    APP_MCP_MANIFEST_URL=http://localhost:4100/manifest.json uv run python examples/demo_server.py
 
-The URL picks the environment: /w/<workspace>/<environment>/mcp for one other than prod. Then open the
-playground against it:
+The URL picks the environment. Then open the playground against it:
 http://localhost:5173/?server=http://localhost:3002/mcp
 """
 
@@ -22,7 +22,7 @@ from mcp.server.mcpserver import MCPServer
 from pydantic import Field
 from starlette.middleware.cors import CORSMiddleware
 
-from app_mcp import connect_app_mcp, mount_app_mcp
+from app_mcp import connect_app_mcp, mount_app_mcp, refresh_endpoint
 
 PORT = int(os.environ.get("PORT", "3002"))
 
@@ -116,13 +116,15 @@ async def get_revenue(year: int) -> dict[str, Any]:
 
 
 def main() -> None:
-    url = os.environ.get("APP_MCP_MCP_URL")
+    url = os.environ.get("APP_MCP_MANIFEST_URL")
     if url:
-        app_mcp = connect_app_mcp(url, os.environ.get("APP_MCP_MCP_TOKEN", ""), refresh_seconds=10)
-        # This server is long-lived, so it can follow app-mcp releases and tell clients about them.
+        app_mcp = connect_app_mcp(url, refresh_seconds=10)
+        # This server is long-lived, so it can follow the environment's changes and tell clients about them.
         mount_app_mcp(server, app_mcp, watch=True)
+        # app-mcp calls it after every change: `app-mcp env set <environment> --refresh-url http://<host>:3002/app-mcp/refresh`.
+        server.custom_route("/app-mcp/refresh", methods=["POST"])(refresh_endpoint(app_mcp))
     else:
-        print("APP_MCP_MCP_URL is not set: serving the company tools only.")
+        print("APP_MCP_MANIFEST_URL is not set: serving the company tools only.")
 
     app = server.streamable_http_app()
     app.add_middleware(

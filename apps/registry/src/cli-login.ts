@@ -1,8 +1,6 @@
 import type { Hono } from "hono";
 import { z } from "zod";
-import { endUserPath } from "./api.js";
 import { resolveMembership, type AuthConfig } from "./auth.js";
-import { DEFAULT_ENVIRONMENT } from "@app-mcp/format";
 import { RegistryError, type Store } from "./store.js";
 
 /** How long the CLI has to exchange the code it was sent after the person clicked Allow. */
@@ -88,7 +86,7 @@ export function enableCliLogin(
     return c.json({ email: signedIn.user.email });
   });
 
-  // The person clicked Allow. Same-origin only, like the web console: the session cookie alone isn't enough.
+  // The person clicked Allow. Same-origin only: the session cookie alone isn't enough.
   app.post("/cli/approve", async (c) => {
     if (c.req.header("origin") !== origin) return c.json({ error: "Cross-origin request" }, 403);
     const signedIn = await session(c.req.raw);
@@ -122,13 +120,7 @@ export function enableCliLogin(
         token,
         email: (await store.user(userId))?.email,
         // The active one first: the CLI's default until `app-mcp use` picks another.
-        workspaces: workspaces.map(({ id, name, slug, role }) => ({
-          id,
-          name,
-          slug,
-          role,
-          mcp: `${config.baseURL}${endUserPath(slug, DEFAULT_ENVIRONMENT)}`,
-        })),
+        workspaces: workspaces.map(({ id, name, slug, role }) => ({ id, name, slug, role })),
       });
     } catch (error) {
       if (error instanceof RegistryError) return c.json({ error: "This sign-in was already used. Run app-mcp login again." }, 400);

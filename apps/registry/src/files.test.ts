@@ -3,8 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 import { afterAll, describe, expect, it } from "vitest";
-import { directoryFiles } from "./files-node.js";
-import { FileConflict, memoryFiles, r2Files, readJson, update, type R2Bucket, type RegistryFiles } from "./files.js";
+import { directoryFiles } from "@app-mcp/runtime/publish/node";
+import { FileConflict, memoryFiles, r2Files, readJson, update, type R2Bucket, type RegistryFiles } from "@app-mcp/runtime/publish";
 
 const cleanup: (() => Promise<unknown>)[] = [];
 afterAll(() => Promise.all(cleanup.map((run) => run())));

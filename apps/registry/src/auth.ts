@@ -1,13 +1,11 @@
 import { randomBytes } from "node:crypto";
-import { cimd, type CimdOptions } from "@better-auth/cimd";
-import { mcp } from "@better-auth/mcp";
 import { betterAuth, type BetterAuthOptions } from "better-auth";
-import { genericOAuth, jwt } from "better-auth/plugins";
+import { genericOAuth } from "better-auth/plugins";
 import type { Database } from "./db.js";
 import type { Store } from "./store.js";
 
 export interface AuthConfig {
-  /** Public URL of the registry, e.g. https://registry.example.com. The MCP resource is `${baseURL}/mcp`. */
+  /** Public URL of the registry, e.g. https://registry.example.com. */
   baseURL: string;
   secret: string;
   /** hosted: everyone gets a personal workspace. self-hosted: everyone joins the single workspace. */
@@ -26,11 +24,6 @@ export interface AuthConfig {
   /** Email + password sign-in. Meant for local development and small self-hosted installs. */
   password: boolean;
   /**
-   * Open dynamic client registration (RFC 7591). Off by default: Claude and ChatGPT use Client ID
-   * Metadata Documents. Enable for local development or clients that only support DCR.
-   */
-  dynamicRegistration?: boolean;
-  /**
    * Prefix for better-auth's cookie names. Browsers scope cookies by host, not port, so every registry on
    * localhost (main checkout, worktrees, other projects) would otherwise share one session cookie and sign
    * each other out. Unset elsewhere: deployed registries keep better-auth's names, and renaming them logs everyone out.
@@ -39,12 +32,6 @@ export interface AuthConfig {
 }
 
 export const SSO_PROVIDER_ID = "sso";
-
-/**
- * Fetches Client ID Metadata Documents without reaching private networks: `@better-auth/cimd/node` on
- * Node, which pins the checked DNS answer; a plain fetch on Workers, whose egress can't reach them.
- */
-export type MetadataFetch = CimdOptions["fetchClientMetadataResource"];
 
 /** Settings from environment variables: `process.env` on Node, the Worker's env (vars and secrets) on Cloudflare. */
 export function authConfigFromEnv(env: Record<string, string | undefined>): AuthConfig {
@@ -77,24 +64,22 @@ export function authConfigFromEnv(env: Record<string, string | undefined>): Auth
           }
         : undefined,
     password: env.APP_MCP_PASSWORD_LOGIN === "true",
-    dynamicRegistration: env.APP_MCP_ALLOW_DCR === "true",
   };
 }
 
 /**
- * better-auth as the OAuth 2.1 authorization server for the registry MCP:
- * MCP clients (Claude, ChatGPT…) identify via Client ID Metadata Documents, people sign in
- * with GitHub / Google / the company IdP, and access tokens are JWTs bound to `${baseURL}/mcp`.
+ * better-auth for signing people in (GitHub, Google, the company IdP, or a password) on the way to
+ * `app-mcp login`. The CLI then holds a person token; the registry has no other sign-in.
  */
-export function createAuth(db: Database, store: Store, config: AuthConfig, fetchClientMetadataResource: MetadataFetch) {
-  return betterAuth(authOptions(db, store, config, fetchClientMetadataResource));
+export function createAuth(db: Database, config: AuthConfig) {
+  return betterAuth(authOptions(db, config));
 }
 
 /**
  * better-auth's settings. Its tables are in `migrations/` like ours (`pnpm auth-schema` regenerates
  * them after a plugin change), so it never migrates at runtime.
  */
-export function authOptions(db: Database, store: Store, config: AuthConfig, fetchClientMetadataResource: MetadataFetch) {
+export function authOptions(db: Database, config: AuthConfig) {
   return {
     baseURL: config.baseURL,
     basePath: "/api/auth",
@@ -107,39 +92,22 @@ export function authOptions(db: Database, store: Store, config: AuthConfig, fetc
       ...(config.github ? { github: config.github } : {}),
       ...(config.google ? { google: config.google } : {}),
     },
-    plugins: [
-      jwt(),
-      mcp({
-        loginPage: "/sign-in",
-        consentPage: "/consent",
-        resource: `${config.baseURL}/mcp`,
-        allowDynamicClientRegistration: Boolean(config.dynamicRegistration),
-        allowUnauthenticatedClientRegistration: Boolean(config.dynamicRegistration),
-        // The access token names the person, not a workspace: /mcp manages their active one, as the
-        // console does, and reads their role there on every request. A first sign-in joins or makes one here.
-        customAccessTokenClaims: async ({ user }) => {
-          if (user) await resolveMembership(store, config, user);
-          return {};
-        },
-      }),
-      cimd({ fetchClientMetadataResource, metadataProfile: "mcp-2026-07-28" }),
-      ...(config.oidc
-        ? [
-            genericOAuth({
-              config: [
-                {
-                  providerId: SSO_PROVIDER_ID,
-                  name: config.oidc.name,
-                  discoveryUrl: `${config.oidc.issuer}/.well-known/openid-configuration`,
-                  clientId: config.oidc.clientId,
-                  clientSecret: config.oidc.clientSecret,
-                  scopes: ["openid", "email", "profile"],
-                },
-              ],
-            }),
-          ]
-        : []),
-    ],
+    plugins: config.oidc
+      ? [
+          genericOAuth({
+            config: [
+              {
+                providerId: SSO_PROVIDER_ID,
+                name: config.oidc.name,
+                discoveryUrl: `${config.oidc.issuer}/.well-known/openid-configuration`,
+                clientId: config.oidc.clientId,
+                clientSecret: config.oidc.clientSecret,
+                scopes: ["openid", "email", "profile"],
+              },
+            ],
+          }),
+        ]
+      : [],
   } satisfies BetterAuthOptions;
 }
 
@@ -159,10 +127,7 @@ const membershipOptions = (config: AuthConfig) => ({
   allowedEmails: config.allowedEmails,
 });
 
-/**
- * The person's active workspace, joined or made at sign-in: for the web console, the CLI page and the
- * OAuth consent. Connected MCP clients carry their own workspace in the access token.
- */
+/** The person's active workspace, joined or made at sign-in, for the CLI page. */
 export function resolveMembership(store: Store, config: AuthConfig, user: User) {
   return store.resolveMembership(signedInUser(user), membershipOptions(config));
 }

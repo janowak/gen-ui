@@ -1,13 +1,14 @@
 [project]
 name = "app-mcp-sdk"
 version = "0.2.0"
-description = "app-mcp for Python MCP servers: forms, charts and registry components as MCP Apps, served by app-mcp."
+description = "app-mcp for Python MCP servers: forms, charts, views and registry components as MCP Apps, served from an environment manifest."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
 dependencies = [
     "mcp>=2.3,<3",
     "httpx2>=2.10",
+    "jsonschema>=4.26.0",
 ]
 
 [dependency-groups]

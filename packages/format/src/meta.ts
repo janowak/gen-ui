@@ -6,7 +6,7 @@
 /** Set on registry previews: the view renders without calling tools, which live on the company's own server. */
 export const PREVIEW_META_KEY = "app-mcp/preview";
 
-/** Set where the server has no data tools (the public end-user MCP, `app-mcp serve`): the view renders without calling tools. */
+/** Set where the server has no data tools (`app-mcp serve`'s own MCP): the view renders without calling tools. */
 export const NO_DATA_TOOLS_META_KEY = "app-mcp/noDataTools";
 
 /** The current workspace theme. */

@@ -105,7 +105,7 @@ export const PRESETS: Record<string, { tool: string; args: Record<string, unknow
       data: { categories: ["Free", "Pro", "Team", "Enterprise"], series: [{ name: "Accounts", values: [620, 210, 70, 12] }] },
     },
   },
-  "Rating (registry component)": {
+  "Rating (published component)": {
     tool: "render_rating",
     args: { question: "How was your last order?", subject: "order-1042" },
   },
@@ -161,7 +161,4 @@ export const PRESETS: Record<string, { tool: string; args: Record<string, unknow
       ],
     },
   },
-  "Registry: manage components": { tool: "manage_components", args: {} },
-  "Registry: theme controller": { tool: "open_theme_controller", args: {} },
-  "Registry: preview rating (active environment)": { tool: "preview_rating", args: { question: "Preview: how was it?" } },
 };

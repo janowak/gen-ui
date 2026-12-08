@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { parse, type DefaultTreeAdapterMap } from "parse5";
-import type { UiDocument } from "@app-mcp/runtime";
+import type { UiDocument } from "../views.js";
 
 /**
  * The public files views load. Two kinds of key: content-addressed JS/CSS, which never change, and
@@ -20,6 +20,13 @@ export const POINTER_ASSET = /^p\/[a-f0-9-]{36}\/[a-z][a-z0-9]{0,14}\/[a-z][a-z0
 export const pointerKey = (workspaceId: string, environment: string, name: string, line: number) =>
   `p/${workspaceId}/${environment}/${name}/${line}.js`;
 
+/**
+ * `e/<workspace id>/<environment>.json`: the environment's manifest, which @app-mcp/sdk reads and serves.
+ * Rewritten on every change; readers revalidate it with its ETag.
+ */
+export const MANIFEST_ASSET = /^e\/[a-f0-9-]{36}\/[a-z][a-z0-9]{0,14}\.json$/;
+export const manifestKey = (workspaceId: string, environment: string) => `e/${workspaceId}/${environment}.json`;
+
 /** How long browsers and the edge keep a pointer: a publish reaches every view within this. */
 export const POINTER_MAX_AGE = 60;
 
@@ -33,9 +40,19 @@ export const viewRuntimeKey = (hash: string, name: string) => `v/${hash}/${name}
 /** The name the view page's pointer is kept under: reserved, so no component has it. */
 export const VIEW_POINTER = { name: "view", line: 1 };
 
-export function assetKind(key: string): "immutable" | "pointer" | undefined {
-  return IMMUTABLE_ASSET.test(key) || VIEW_RUNTIME_ASSET.test(key) ? "immutable" : POINTER_ASSET.test(key) ? "pointer" : undefined;
+export function assetKind(key: string): "immutable" | "pointer" | "manifest" | undefined {
+  if (IMMUTABLE_ASSET.test(key) || VIEW_RUNTIME_ASSET.test(key)) return "immutable";
+  if (POINTER_ASSET.test(key)) return "pointer";
+  return MANIFEST_ASSET.test(key) ? "manifest" : undefined;
 }
+
+/** The content type an asset key is served with. */
+export const assetContentType = (key: string) =>
+  key.endsWith(".json")
+    ? "application/json; charset=utf-8"
+    : key.endsWith(".css")
+      ? "text/css; charset=utf-8"
+      : "text/javascript; charset=utf-8";
 
 const directory = (hosting: StaticHosting) => new URL(hosting.baseURL.endsWith("/") ? hosting.baseURL : `${hosting.baseURL}/`);
 
@@ -137,10 +154,34 @@ export async function putPartFile(hosting: StaticHosting, source: string, kind: 
 /** The absolute URL of an asset key. */
 export const assetURL = (hosting: StaticHosting, key: string) => new URL(key, directory(hosting)).href;
 
-export function assetHeaders(contentType: string, kind: "immutable" | "pointer" = "immutable"): Record<string, string> {
+/**
+ * The response for a stored asset. A manifest carries an ETag of its bytes, so servers polling it get
+ * 304 until it changes; everything else is cached by its max age.
+ */
+export async function assetResponse(
+  request: Request,
+  asset: { body: Uint8Array; contentType: string },
+  kind: "immutable" | "pointer" | "manifest",
+): Promise<Response> {
+  const headers = assetHeaders(asset.contentType, kind);
+  if (kind === "manifest") {
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", asset.body));
+    const etag = `"${Array.from(digest.subarray(0, 12), (b) => b.toString(16).padStart(2, "0")).join("")}"`;
+    headers.ETag = etag;
+    if (request.headers.get("if-none-match") === etag) return new Response(null, { status: 304, headers });
+  }
+  return new Response(request.method === "HEAD" ? null : asset.body, { headers });
+}
+
+export function assetHeaders(contentType: string, kind: "immutable" | "pointer" | "manifest" = "immutable"): Record<string, string> {
   return {
     "Content-Type": contentType,
-    "Cache-Control": kind === "immutable" ? "public, max-age=31536000, immutable" : `public, max-age=${POINTER_MAX_AGE}`,
+    "Cache-Control":
+      kind === "immutable"
+        ? "public, max-age=31536000, immutable"
+        : kind === "pointer"
+          ? `public, max-age=${POINTER_MAX_AGE}`
+          : "public, no-cache",
     "Access-Control-Allow-Origin": "*",
     "Cross-Origin-Resource-Policy": "cross-origin",
     "X-Content-Type-Options": "nosniff",

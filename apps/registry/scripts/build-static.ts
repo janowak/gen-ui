@@ -1,13 +1,10 @@
 import { mkdir, writeFile } from "node:fs/promises";
-import { loadAssets } from "../src/assets-node.js";
-import { fileAssetStore } from "../src/static-assets-node.js";
-import { hostViews } from "../src/views.js";
+import { hostBuiltIns } from "@app-mcp/runtime/publish";
+import { fileAssetStore, loadBuiltInFiles } from "@app-mcp/runtime/publish/node";
+import { PLACEHOLDER_ASSET_URL } from "../src/views.js";
 
 // The deployment includes built-ins as static files: cold isolates never upload them to R2.
-const hosting = { baseURL: "https://app-mcp-assets.invalid/assets/", store: fileAssetStore("dist-static/assets") };
-const assets = await hostViews(await loadAssets(), hosting);
+const hosting = { baseURL: PLACEHOLDER_ASSET_URL, store: fileAssetStore("dist-static/assets") };
+const builtIns = await hostBuiltIns(hosting, await loadBuiltInFiles());
 await mkdir("dist-static", { recursive: true });
-await writeFile(
-  "dist-static-views.txt",
-  JSON.stringify({ views: assets.views, viewMetadata: assets.viewMetadata, viewRuntime: assets.viewRuntime }),
-);
+await writeFile("dist-static-views.txt", JSON.stringify(builtIns));

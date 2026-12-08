@@ -390,10 +390,10 @@
                 Publish
               </h3>
               <p class="text-sm leading-relaxed text-muted-foreground">
-                One command puts them in your workspace. Add its address in Claude or ChatGPT to try the flow yourself.
+                One command publishes them as static files: to any host you run, or to the app-mcp registry.
               </p>
-              <pre class="code"><code>$ <span class="k">app-mcp publish</span>
-# serves rating 1.3.0</code></pre>
+              <pre class="code"><code>$ <span class="k">app-mcp publish</span> --out app-mcp
+# prod serves rating 1.3</code></pre>
             </li>
             <li class="flex flex-col gap-4 md:row-span-3 md:grid md:grid-rows-subgrid">
               <h3 class="flex items-center gap-3 font-medium">
@@ -402,14 +402,14 @@
                   aria-hidden="true"
                   >3</span
                 >
-                Customers connect
+                Your server serves them
               </h3>
               <p class="text-sm leading-relaxed text-muted-foreground">
-                They add the same address as a connector. New versions reach running chats without a restart.
+                The SDK reads the manifest and adds the tools to your MCP server. New versions reach running chats without a restart.
               </p>
-              <pre class="code"><code>Settings → Connectors → Add
-<span class="s">https://api.app-mcp.com</span>
-  /w/&lt;workspace&gt;/mcp</code></pre>
+              <pre class="code"><code><span class="k">await</span> mountAppMcp(server, {
+  appMcp: connectAppMcp({ <span class="s">url</span> }),
+});</code></pre>
             </li>
           </ol>
         </div>
@@ -573,35 +573,38 @@ Finish with my admin link and the link my users add.</code></pre>
 
       <section class="scroll-mt-14 border-t" id="hosting" aria-labelledby="hosting-title">
         <div class="mx-auto max-w-6xl px-4 py-20 sm:px-6 md:py-28">
-          <h2 class="text-3xl font-semibold tracking-tight text-balance sm:text-4xl" id="hosting-title">Start hosted, grow from there</h2>
+          <h2 class="text-3xl font-semibold tracking-tight text-balance sm:text-4xl" id="hosting-title">
+            Open source, hosted where you choose
+          </h2>
           <p class="mt-3 max-w-2xl text-lg text-muted-foreground">
             Add your own data when a flow needs it, and run app-mcp yourself when nothing may leave your network.
           </p>
           <ol class="mt-12 grid list-none gap-4 md:grid-cols-3">
             <li class="card px-5 ring-2 ring-primary">
               <div class="flex items-center justify-between gap-2">
-                <h3 class="font-medium">Hosted</h3>
+                <h3 class="font-medium">Your own hosting</h3>
                 <span class="badge badge-default">Start here</span>
               </div>
               <p class="text-muted-foreground">
-                Publish your components and share your workspace address. Components, workflows, forms and charts, with no server to run.
+                Publish to a directory and upload it to any static host. No account, no service to trust: open source, MIT.
               </p>
-              <a class="mt-auto font-medium underline-offset-4 hover:underline" href="#start">Get started</a>
+              <a class="mt-auto font-medium underline-offset-4 hover:underline" href="https://github.com/janowak/gen-ui">Read the code</a>
             </li>
             <li class="card px-5" id="data">
               <h3 class="font-medium">With your data</h3>
               <p class="text-muted-foreground">
-                Mount app-mcp in the MCP server you already run. Views search, load and submit through your tools; app-mcp never sees the
-                results.
+                Mount app-mcp in the MCP server you already run. The tools run there; views search, load and submit through your tools, and
+                nothing goes through app-mcp.
               </p>
               <pre class="code mt-auto"><code><span class="k">await</span> mountAppMcp(server, {
-  appMcp: connectAppMcp({ url, token }),
+  appMcp: connectAppMcp({ url }),
 });</code></pre>
             </li>
             <li class="card px-5" id="self-host">
-              <h3 class="font-medium">Self-hosted</h3>
+              <h3 class="font-medium">A registry for your team</h3>
               <p class="text-muted-foreground">
-                One container with a SQLite file inside your network, with your company's sign-in. Everything else works the same.
+                Sign-in, members and CI tokens over the same files: one container with a SQLite file inside your network, with your
+                company's sign-in.
               </p>
               <a
                 class="mt-auto font-medium underline-offset-4 hover:underline"

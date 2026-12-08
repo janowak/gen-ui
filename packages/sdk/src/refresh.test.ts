@@ -1,42 +1,47 @@
-import type { AddressInfo } from "node:net";
-import { createRegistryApp, loadAssets, openDatabase, type Refresher, type Store } from "@app-mcp/registry";
-import { serve, type ServerType } from "@hono/node-server";
+import { MANIFEST_FORMAT, type EnvironmentManifest } from "@app-mcp/format";
 import { Client } from "@modelcontextprotocol/client";
 import { InMemoryTransport, McpServer } from "@modelcontextprotocol/server";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { connectAppMcp, mountAppMcp, refreshHandler, type AppMcpClient } from "./index.js";
 
-const html = (label: string) => `<!doctype html><html><body>${label}</body></html>`;
-const rating = (description: string) => ({
-  name: "rating",
-  description,
-  props: { type: "object", properties: { question: { type: "string" } } },
-  tools: [],
+/** A manifest with one component tool, whose description tells revisions apart. */
+const manifest = (revision: number): EnvironmentManifest => ({
+  format: MANIFEST_FORMAT,
+  environment: "prod",
+  revision,
+  theme: null,
+  dataTools: true,
+  tools: [
+    {
+      name: "render_rating",
+      description: `Ask for a rating (revision ${revision}).`,
+      inputSchema: { type: "object", properties: { question: { type: "string" } } },
+      _meta: { ui: { resourceUri: "ui://app-mcp/c/rating/1" } },
+      run: { kind: "component", title: "Rating" },
+    },
+  ],
+  resources: [{ uri: "ui://app-mcp/c/rating/1", name: "app-mcp rating", text: "<p>rating</p>" }],
+  lines: {},
+  prompts: [],
 });
 
-let registry: ServerType;
-let store: Store;
-let refresher: Refresher;
-let acme: string;
-let url: string;
-let token: string;
-let upstream = 0;
-const counted: typeof fetch = (input, init) => {
-  upstream++;
-  return fetch(input, init);
-};
-const servers: ServerType[] = [];
-const clients: AppMcpClient[] = [];
-
-function listen(fetchHandler: (request: Request) => Response | Promise<Response>): Promise<ServerType> {
-  const server = serve({ fetch: fetchHandler, port: 0 });
-  servers.push(server);
-  return new Promise((resolve) => server.once("listening", () => resolve(server)));
+/** app-mcp's manifest file behind an injected fetch: answers 304 to its current ETag and counts requests. */
+function hosted() {
+  const state = { revision: 1, requests: 0 };
+  const fetch: typeof globalThis.fetch = async (_input, init) => {
+    state.requests++;
+    const etag = `"${state.revision}"`;
+    if (new Headers(init?.headers).get("if-none-match") === etag) return new Response(null, { status: 304, headers: { etag } });
+    return Response.json(manifest(state.revision), { headers: { etag } });
+  };
+  return { state, fetch };
 }
-const port = (server: ServerType) => (server.address() as AddressInfo).port;
 
-function connect(refreshSeconds = 0): AppMcpClient {
-  const appMcp = connectAppMcp({ url, token, refreshSeconds, fetch: counted, logger: { warn: () => {} } });
+const clients: AppMcpClient[] = [];
+afterEach(() => clients.splice(0).forEach((c) => c.close()));
+
+function connect(fetch: typeof globalThis.fetch, refreshSeconds = 0): AppMcpClient {
+  const appMcp = connectAppMcp({ url: "https://assets.test/e/acme/prod.json", refreshSeconds, fetch, logger: { warn: () => {} } });
   clients.push(appMcp);
   return appMcp;
 }
@@ -53,90 +58,87 @@ async function companyServer(appMcp: AppMcpClient) {
   return { client, notified };
 }
 
-/** The two published revisions of rating differ in what the model reads, so serving the other one changes the tool. */
-async function ratingDescription(client: Client): Promise<string | undefined> {
-  return (await client.listTools()).tools.find((t) => t.name === "render_rating")?.description;
-}
-
-beforeAll(async () => {
-  const created = createRegistryApp(openDatabase(":memory:"), { assets: await loadAssets(), allowPrivateWebhooks: true });
-  ({ store, refresher } = created);
-  acme = await store.createWorkspace("Acme");
-  token = await store.createToken(acme, "server", "acme-mcp");
-  await store.publish(acme, rating("Ask for a rating."), html("rating v1"));
-  await store.publish(acme, rating("Ask for a rating, with a comment."), html("rating v1.1"), "prod");
-  await store.deployVersion(acme, "rating", "1.1", "prod");
-  registry = await listen(created.app.fetch);
-  url = `http://localhost:${port(registry)}/w/acme/mcp`;
-});
-
-afterAll(() => {
-  for (const client of clients) client.close();
-  for (const server of servers) server.close();
-});
+const ratingDescription = async (client: Client) => (await client.listTools()).tools.find((t) => t.name === "render_rating")?.description;
 
 describe("refresh", () => {
-  it("re-lists app-mcp's tools only when the environment's revision changed", async () => {
-    const appMcp = connect();
+  it("reads the manifest again only when it changed", async () => {
+    const { state, fetch } = hosted();
+    const appMcp = connect(fetch);
     await appMcp.ready();
-    expect(appMcp.revision()).toBe((await store.environment(acme, "prod"))?.revision);
+    expect(appMcp.revision()).toBe(1);
 
-    const before = upstream;
     await appMcp.refresh();
-    expect(upstream).toBe(before + 1); // the revision, nothing else
+    expect(state.requests).toBe(2); // a 304
+    expect(appMcp.revision()).toBe(1);
 
-    await store.deployVersion(acme, "rating", "1.2", "prod");
+    state.revision = 2;
     await appMcp.refresh();
-    expect(upstream).toBeGreaterThan(before + 2);
-    expect(appMcp.revision()).toBe((await store.environment(acme, "prod"))?.revision);
-    await store.deployVersion(acme, "rating", "1.1", "prod");
+    expect(appMcp.revision()).toBe(2);
+  });
+
+  it("shares one check between concurrent calls, and runs one more after a call that came in during it", async () => {
+    const { state, fetch } = hosted();
+    const appMcp = connect(fetch);
+    await appMcp.ready();
+    state.revision = 2;
+    await Promise.all([appMcp.refresh(), appMcp.refresh(), appMcp.refresh()]);
+    // The running check, then one queued check for the two calls that came in during it.
+    expect(state.requests).toBe(3);
+    expect(appMcp.revision()).toBe(2);
   });
 
   it("checks an old copy in the background when app-mcp's tools are used", async () => {
-    const appMcp = connect(0.05);
+    const { state, fetch } = hosted();
+    const appMcp = connect(fetch, 0.05);
     const { client, notified } = await companyServer(appMcp);
     const before = await ratingDescription(client);
 
-    await store.deployVersion(acme, "rating", "1.2", "prod");
+    state.revision = 2;
     await new Promise((resolve) => setTimeout(resolve, 80));
     // Answered from the copy at once; the check runs after it.
-    await client.callTool({ name: "render_form", arguments: { fields: [{ name: "notes", label: "Notes", type: "textarea" }] } });
+    const result = await client.callTool({ name: "render_rating", arguments: { question: "How was it?" } });
+    expect(result.isError).toBeFalsy();
     await vi.waitFor(() => expect(notified).toHaveBeenCalled());
     expect(await ratingDescription(client)).not.toBe(before);
-    await store.deployVersion(acme, "rating", "1.1", "prod");
   });
 
   it("updates a watching server right away when app-mcp calls its refresh endpoint", async () => {
-    const appMcp = connect();
+    const { state, fetch } = hosted();
+    const appMcp = connect(fetch);
     const { client, notified } = await companyServer(appMcp);
-    const before = await ratingDescription(client);
-    const endpoint = await listen(refreshHandler(appMcp));
-    await store.setRefreshUrl(acme, "prod", `http://localhost:${port(endpoint)}/app-mcp/refresh`);
+    expect(await ratingDescription(client)).toBe("Ask for a rating (revision 1).");
 
-    await store.deployVersion(acme, "rating", "1.2", "prod");
-    await refresher.idle();
+    state.revision = 2;
+    const handle = refreshHandler(appMcp);
+    const res = await handle(
+      new Request("http://acme.test/app-mcp/refresh", {
+        method: "POST",
+        body: JSON.stringify({ type: "app-mcp.refresh", environment: "prod", revision: 2 }),
+      }),
+    );
+    expect(res.status).toBe(202);
     await vi.waitFor(() => expect(notified).toHaveBeenCalled());
-    expect(await ratingDescription(client)).not.toBe(before);
-    expect((await store.environment(acme, "prod"))?.lastRefresh).toMatchObject({ ok: true, status: 202 });
-
-    await store.setRefreshUrl(acme, "prod", null);
-    await store.deployVersion(acme, "rating", "1.1", "prod");
+    expect(await ratingDescription(client)).toBe("Ask for a rating (revision 2).");
   });
 
   it("ignores refresh calls for a revision it already has, and anything but POST", async () => {
-    const appMcp = connect();
+    const { state, fetch } = hosted();
+    const appMcp = connect(fetch);
     await appMcp.ready();
     const handle = refreshHandler(appMcp);
     const post = (body: unknown) => handle(new Request("http://acme.test/app-mcp/refresh", { method: "POST", body: JSON.stringify(body) }));
 
-    const before = upstream;
+    const before = state.requests;
     const res = await post({ type: "app-mcp.refresh", environment: "prod", revision: appMcp.revision() });
     expect(res.status).toBe(202);
-    expect(await res.json()).toEqual({ revision: appMcp.revision() });
-    expect(upstream).toBe(before);
+    expect(await res.json()).toEqual({ revision: 1 });
+    expect(state.requests).toBe(before);
     expect((await handle(new Request("http://acme.test/app-mcp/refresh"))).status).toBe(405);
 
-    await post({ revision: appMcp.revision()! + 1 });
-    await vi.waitFor(() => expect(upstream).toBe(before + 1));
+    // No body or no revision: check anyway.
+    await handle(new Request("http://acme.test/app-mcp/refresh", { method: "POST" }));
+    await vi.waitFor(() => expect(state.requests).toBe(before + 1));
+    await post({ revision: 2 });
+    await vi.waitFor(() => expect(state.requests).toBe(before + 2));
   });
 });

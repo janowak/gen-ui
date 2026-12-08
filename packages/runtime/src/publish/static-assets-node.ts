@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile, link, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { assetKind, type StaticAssetStore } from "./static-assets.js";
+import { assetContentType, assetKind, type StaticAssetStore } from "./static-assets.js";
 
 /** Only content-addressed JS/CSS keys and pointer keys are accepted, never paths supplied by a publisher. */
 export function fileAssetStore(directory: string): StaticAssetStore {
@@ -16,8 +16,8 @@ export function fileAssetStore(directory: string): StaticAssetStore {
       const temporary = join(dirname(destination), `.${randomUUID()}.tmp`);
       try {
         await writeFile(temporary, body, { flag: "wx" });
-        if (assetKind(key) === "pointer") {
-          // A pointer is replaced in one step: a reader gets the old one or the new one.
+        if (assetKind(key) !== "immutable") {
+          // A pointer or manifest is replaced in one step: a reader gets the old one or the new one.
           await rename(temporary, destination);
           return;
         }
@@ -34,7 +34,7 @@ export function fileAssetStore(directory: string): StaticAssetStore {
       try {
         return {
           body: await readFile(path(key)),
-          contentType: key.endsWith(".js") ? "text/javascript; charset=utf-8" : "text/css; charset=utf-8",
+          contentType: assetContentType(key),
         };
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;

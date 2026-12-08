@@ -1,152 +1,39 @@
-import { viewDocument, type UiDocument } from "@app-mcp/runtime";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   DEFAULT_ENVIRONMENT,
-  MAX_ICON_BYTES,
-  type Branding,
-  type Catalog,
-  type CatalogComponent,
-  type ComponentManifest,
-  componentMetadata,
-  isPart,
-  isTool,
-  compareVersions,
-  MAX_BUNDLE_BYTES,
-  parseVersion,
-  type IconType,
-  type Theme,
-  type Workflow,
-  MAX_INSTRUCTIONS,
-  serverInstructions,
   slugify,
   WorkspaceSlug,
+  type Catalog,
+  type ComponentManifest,
+  type EnvironmentManifest,
+  type Theme,
+  type Workflow,
 } from "@app-mcp/format";
-import { lineBreaks } from "./compat.js";
-import { statement, type Database, type Statement } from "./db.js";
-import { readJson, update, type RegistryFiles } from "./files.js";
-import type { Quotas } from "./quotas.js";
+import type { UiDocument, ViewBundle, ViewName } from "@app-mcp/runtime";
 import {
-  assetURL,
-  externalize,
-  pointerKey,
-  putPartFile,
-  VIEW_POINTER,
-  viewRuntimeKey,
-  writePointer,
+  PublishError,
+  Publisher,
+  type ComponentSummary,
+  type EnvironmentChange,
+  type EnvironmentFile,
+  type PublishOptions,
+  type PublishResult,
+  type RegistryFiles,
   type StaticHosting,
-} from "./static-assets.js";
+} from "@app-mcp/runtime/publish";
+import { statement, type Database, type Statement } from "./db.js";
+import type { Quotas } from "./quotas.js";
 
-/** One published version in a component's log. Records are only ever added. */
-interface LogRecord {
-  /** `<line>.<revision>` */
-  version: string;
-  /** Hash of the bundle as it is stored and served. */
-  hash: string;
-  /** Hash of the bundle as it was built, before static hosting moved its scripts and styles out: what a re-publish is compared with. */
-  sourceHash: string;
-  manifest: ComponentManifest;
-  /** The part's module and styles, as asset keys. Set for a component that is a part. */
-  part?: PartKeys;
-  at: string;
-}
+export type { ComponentSummary, EnvironmentChange, EnvironmentFile, PublishOptions, PublishResult };
 
-/** A part's files in static hosting: content-addressed keys, `<sha256>.js` and `<sha256>.css`. */
-export interface PartKeys {
-  js: string;
-  css?: string;
-}
-interface ComponentLog {
-  records: LogRecord[];
-}
-
-/** What a line of a component serves in one environment. */
-export interface ServedLine {
-  version: string;
-  hash: string;
-  manifest: ComponentManifest;
-  part?: PartKeys;
-}
-
-/** The parts an environment's `render_view` page loads: the current line of every component that is one. */
-export function servedParts(state: EnvironmentFile): Record<string, PartKeys> {
-  const parts: Record<string, PartKeys> = {};
-  for (const [name, component] of Object.entries(state.components).sort(([a], [b]) => (a < b ? -1 : 1))) {
-    const line = currentLine(component);
-    if (line?.part && isPart(line.manifest)) parts[name] = line.part;
-  }
-  return parts;
-}
-export interface ServedComponent {
-  /** The line new messages get (the component's tool); null once the component was removed from the environment. */
-  current: number | null;
-  /** Every line the environment has served, by line number: messages rendered on one keep loading it. */
-  lines: Record<string, ServedLine>;
-}
-/** An environment's catalog file: everything it serves. `revision` goes up by one with every change. */
-export interface EnvironmentFile {
-  revision: number;
-  theme: Theme | null;
-  instructions: string | null;
-  workflows: Workflow[];
-  builtIns: boolean;
-  components: Record<string, ServedComponent>;
-}
-
-const emptyEnvironment = (): EnvironmentFile => ({
-  revision: 0,
-  theme: null,
-  instructions: null,
-  workflows: [],
-  builtIns: true,
-  components: {},
-});
-
-const logKey = (workspaceId: string, name: string) => `w/${workspaceId}/components/${name}.json`;
-const bundleKey = (workspaceId: string, hash: string) => `w/${workspaceId}/bundles/${hash}.json`;
-const environmentKey = (workspaceId: string, environment: string) => `w/${workspaceId}/environments/${environment}.json`;
-
-export const currentLine = (component: ServedComponent | undefined): ServedLine | undefined =>
-  component && component.current !== null ? component.lines[component.current] : undefined;
-
-/** The catalog an environment's MCP is built from: the line of each component new messages get. */
-export function toCatalog(environment: string, state: EnvironmentFile): Catalog {
-  const components: CatalogComponent[] = Object.entries(state.components)
-    .flatMap(([name, component]) => {
-      const line = currentLine(component);
-      return line ? [{ name, version: line.version, ref: String(component.current), hash: line.hash, manifest: line.manifest }] : [];
-    })
-    .sort((a, b) => (a.name < b.name ? -1 : 1));
-  return {
-    environment,
-    theme: state.theme,
-    components,
-    instructions: state.instructions,
-    workflows: state.workflows,
-    builtIns: state.builtIns,
-  };
-}
-
-export interface PublishOptions {
-  /** Publish to this line, whatever the change: a fix for messages rendered on an older line. */
-  line?: number;
-  /** Open a new line, whatever the change: for a break the registry can't see (behaviour, tool results). */
-  newLine?: boolean;
-  /** The part's module and styles, as built (`dist/part.js`, `dist/part.css`). For a component that is a part. */
-  part?: { js: string; css?: string };
-}
-
-const bundleHash = (html: string, resourceMeta?: Record<string, unknown>) =>
-  sha256(resourceMeta ? JSON.stringify({ html, _meta: resourceMeta }) : html).slice(0, 16);
-
-export type Scope = "server" | "publish" | "admin";
+/** What a token may do: publish, or everything. Members of a workspace publish; its admins also manage it. */
+export type Scope = "publish" | "admin";
 export type Role = "member" | "admin";
 
 export interface Membership {
   workspaceId: string;
   userId: string;
   role: Role;
-  /** Active environment in the management MCP: what previews, theme and workflows show. */
-  environment: string;
 }
 
 export interface TokenSummary {
@@ -155,14 +42,12 @@ export interface TokenSummary {
   scope: Scope;
   environments: string[] | null;
   createdAt: string;
-  /** False for a token made in chat whose secret no one has revealed yet: it authenticates nothing. */
-  revealed: boolean;
 }
 
 export interface WorkspaceInfo {
   id: string;
   name: string;
-  /** Its end-user MCP lives at /w/<slug>/mcp. */
+  /** Short name the CLI and API accept in place of the id. */
   slug: string;
 }
 
@@ -221,30 +106,8 @@ export interface TokenInfo {
   environments: string[] | null;
 }
 
-export class RegistryError extends Error {
-  constructor(
-    readonly status: number,
-    message: string,
-  ) {
-    super(message);
-  }
-}
-
-/** The workspace's connector branding; the icon's bytes are served separately. */
-export interface WorkspaceBranding extends Branding {
-  icon: { type: IconType; hash: string } | null;
-}
-
-/** The icon's format, read from its bytes rather than trusted from the upload. */
-export function sniffIcon(bytes: Uint8Array): IconType | undefined {
-  const starts = (...magic: number[]) => magic.every((b, i) => bytes[i] === b);
-  if (starts(0x89, 0x50, 0x4e, 0x47)) return "image/png";
-  if (starts(0xff, 0xd8, 0xff)) return "image/jpeg";
-  if (starts(0x52, 0x49, 0x46, 0x46) && String.fromCharCode(...bytes.slice(8, 12)) === "WEBP") return "image/webp";
-  const head = new TextDecoder().decode(bytes.slice(0, 512)).trimStart();
-  if (/^(<\?xml[^>]*>\s*)?(<!--[\s\S]*?-->\s*)*(<!DOCTYPE svg[^>]*>\s*)?<svg[\s>]/i.test(head)) return "image/svg+xml";
-  return undefined;
-}
+/** A refused request, with the HTTP status the API answers it with. */
+export class RegistryError extends PublishError {}
 
 const now = () => new Date().toISOString();
 
@@ -257,37 +120,14 @@ const newSecret = (scope: Scope) => `gnu_${scope}_${randomBytes(24).toString("ba
 
 type EnvironmentRow = { name: string; refresh_url: string | null; last_refresh: string | null };
 const ENVIRONMENT_COLUMNS = "name, refresh_url, last_refresh";
-const environmentInfo = (row: EnvironmentRow, state: EnvironmentFile): EnvironmentInfo => ({
+const environmentInfo = (row: EnvironmentRow, state: EnvironmentFile, manifestUrl: string): EnvironmentInfo => ({
   name: row.name,
+  manifestUrl,
   revision: state.revision,
   refreshUrl: row.refresh_url,
   lastRefresh: row.last_refresh ? (JSON.parse(row.last_refresh) as LastRefresh) : null,
   builtIns: state.builtIns,
 });
-
-export interface ComponentSummary {
-  name: string;
-  /** The version each environment gives new messages. */
-  environments: Record<string, string>;
-  /** Every published version, newest first. */
-  versions: string[];
-}
-
-export interface PublishResult {
-  /** `<line>.<revision>` */
-  version: string;
-  line: number;
-  hash: string;
-  /** False when this bundle was already published: the environment was only pointed at it. */
-  created: boolean;
-  /** The publish opened a new line; messages rendered on older lines stay on them. */
-  opened: boolean;
-  environment: string;
-  /** The version each environment gives new messages after the publish. */
-  environments: Record<string, string>;
-  /** Breaking changes: why a line was opened, or what was published into a line anyway. */
-  warnings: string[];
-}
 
 /** What app-mcp last got back from an environment's refresh URL. */
 export interface LastRefresh {
@@ -299,20 +139,15 @@ export interface LastRefresh {
 
 export interface EnvironmentInfo {
   name: string;
+  /** Where @app-mcp/sdk reads what the environment serves. */
+  manifestUrl: string;
   /** Bumped by every change to what the environment serves. */
   revision: number;
   /** The company's server endpoint app-mcp calls on each change (@app-mcp/sdk's refresh handler). */
   refreshUrl: string | null;
   lastRefresh: LastRefresh | null;
-  /** Whether the end-user MCP offers the built-in render_form and render_chart. */
+  /** Whether the environment offers the built-in render_form and render_chart. */
   builtIns: boolean;
-}
-
-/** A committed change to what an environment serves: versions, theme, instructions or workflows. */
-export interface EnvironmentChange {
-  workspaceId: string;
-  environment: string;
-  revision: number;
 }
 
 /**
@@ -326,24 +161,6 @@ const WORKSPACE_USED = `((SELECT COUNT(*) FROM members WHERE workspace_id = ?1) 
 /** Whether the workspace (`?1`) has an admin besides the member `?2`. */
 const OTHER_ADMINS = "EXISTS (SELECT 1 FROM members WHERE workspace_id = ?1 AND role = 'admin' AND user_id != ?2)";
 
-/**
- * Hosts send the server instructions on every turn: the environment's instructions plus the workflows
- * without params must fit. Commands don't count; their steps go out only when someone runs them.
- */
-function checkInstructions(instructions: string | null, workflows: Workflow[]): void {
-  const length = serverInstructions(instructions, workflows)?.length ?? 0;
-  if (length <= MAX_INSTRUCTIONS) return;
-  const biggest = workflows
-    .filter((w) => !w.params.length)
-    .sort((a, b) => b.instructions.length - a.instructions.length)
-    .slice(0, 3)
-    .map((w) => `${w.name} (${w.instructions.length})`);
-  throw new RegistryError(
-    400,
-    `The server instructions would be ${length} characters; hosts get at most ${MAX_INSTRUCTIONS}. Shorten the instructions or these workflows, or give them params so they become commands: ${biggest.join(", ") || "none"}`,
-  );
-}
-
 /** SQLite's error for a duplicate key, in node:sqlite's and D1's messages alike. */
 const isUniqueViolation = (error: unknown) => error instanceof Error && /UNIQUE constraint failed/i.test(error.message);
 
@@ -356,20 +173,23 @@ export class Store {
   private readonly listeners = new Set<(change: EnvironmentChange) => void>();
 
   private readonly quotas?: Quotas;
-  private readonly hosting?: StaticHosting;
+  private readonly hosting: StaticHosting;
+  private readonly views: Record<ViewName, ViewBundle>;
   private readonly viewRuntime?: string;
 
   /**
-   * Accounts and access live in `db`; what's published and served lives in `files`. Without `quotas`
-   * (self-hosted) nothing is capped. With `hosting`, every line gets a public pointer views load.
+   * Accounts and access live in `db`; what's published lives in `files`, and what servers and views
+   * load (pointers, manifests) in `hosting`. `views` are the built-in form and chart as hosted
+   * (`hostBuiltIns`). Without `quotas` (self-hosted) nothing is capped.
    */
   constructor(
     private readonly db: Database,
     private readonly files: RegistryFiles,
-    options: { quotas?: Quotas; hosting?: StaticHosting; viewRuntime?: string } = {},
+    options: { hosting: StaticHosting; views: Record<ViewName, ViewBundle>; quotas?: Quotas; viewRuntime?: string },
   ) {
     this.quotas = options.quotas;
     this.hosting = options.hosting;
+    this.views = options.views;
     this.viewRuntime = options.viewRuntime;
   }
 
@@ -389,7 +209,7 @@ export class Store {
 
   // Workspaces and tokens
 
-  /** A new workspace with its prod environment. Its public end-user MCP is on until an admin turns it off. */
+  /** A new workspace with its prod environment. Its caller writes prod's manifest once the rows are in. */
   private async newWorkspace(name: string, slugFrom = name): Promise<{ id: string; statements: Statement[] }> {
     const id = randomUUID();
     const createdAt = now();
@@ -397,7 +217,7 @@ export class Store {
     return {
       id,
       statements: [
-        statement("INSERT INTO workspaces (id, name, slug, hosted, created_at) VALUES (?, ?, ?, 1, ?)", id, name, slug, createdAt),
+        statement("INSERT INTO workspaces (id, name, slug, created_at) VALUES (?, ?, ?, ?)", id, name, slug, createdAt),
         statement("INSERT INTO environments (workspace_id, name, created_at) VALUES (?, ?, ?)", id, DEFAULT_ENVIRONMENT, createdAt),
       ],
     };
@@ -419,6 +239,7 @@ export class Store {
   async createWorkspace(name: string): Promise<string> {
     const { id, statements } = await this.newWorkspace(name);
     await this.db.batch(statements);
+    await this.publisher(id).createEnvironment(DEFAULT_ENVIRONMENT);
     return id;
   }
 
@@ -430,26 +251,11 @@ export class Store {
     return this.db.get("SELECT id, name, slug FROM workspaces WHERE id = ?", workspaceId);
   }
 
-  /** The workspace whose end-user MCP is at /w/<slug>/…, and whether the registry serves it publicly. */
-  async workspaceBySlug(slug: string): Promise<(WorkspaceInfo & { hosted: boolean }) | undefined> {
-    const row = await this.db.get<WorkspaceInfo & { hosted: number }>("SELECT id, name, slug, hosted FROM workspaces WHERE slug = ?", slug);
-    return row && { ...row, hosted: Boolean(row.hosted) };
-  }
-
-  /** The workspace, if the registry hosts its end-user MCP. */
-  hostedWorkspace(workspaceId: string): Promise<WorkspaceInfo | undefined> {
-    return this.db.get("SELECT id, name, slug FROM workspaces WHERE id = ? AND hosted = 1", workspaceId);
-  }
-
-  async isHosted(workspaceId: string): Promise<boolean> {
-    return Boolean(await this.hostedWorkspace(workspaceId));
-  }
-
   async renameWorkspace(workspaceId: string, name: string): Promise<void> {
     await this.db.run("UPDATE workspaces SET name = ? WHERE id = ?", name, workspaceId);
   }
 
-  /** Moves the end-user MCP to /w/<slug>/…: connectors and servers on the old address stop working. */
+  /** Renames the workspace's short name, which the CLI and API accept in place of its id. */
   async setWorkspaceSlug(workspaceId: string, slug: string): Promise<void> {
     const valid = WorkspaceSlug.safeParse(slug);
     if (!valid.success) throw new RegistryError(400, `Invalid address "${slug}": ${valid.error.issues[0]!.message}.`);
@@ -461,71 +267,8 @@ export class Store {
     }
   }
 
-  async setHosted(workspaceId: string, hosted: boolean): Promise<void> {
-    await this.db.run("UPDATE workspaces SET hosted = ? WHERE id = ?", hosted ? 1 : 0, workspaceId);
-  }
-
-  // Branding: how the end-user MCP presents itself to hosts. Hosted servers are built per request, so
-  // a change shows on the next connection; nothing to re-list.
-
-  async branding(workspaceId: string): Promise<WorkspaceBranding> {
-    const row = await this.db.get<{
-      title: string | null;
-      description: string | null;
-      website_url: string | null;
-      icon_type: IconType | null;
-      icon_hash: string | null;
-    }>("SELECT title, description, website_url, icon_type, icon_hash FROM workspaces WHERE id = ?", workspaceId);
-    return {
-      ...(row?.title ? { title: row.title } : {}),
-      ...(row?.description ? { description: row.description } : {}),
-      ...(row?.website_url ? { websiteUrl: row.website_url } : {}),
-      icon: row?.icon_type && row.icon_hash ? { type: row.icon_type, hash: row.icon_hash } : null,
-    };
-  }
-
-  /** Replaces title, description and website; unset ones are cleared. The icon stays. */
-  async setBranding(workspaceId: string, branding: Branding): Promise<void> {
-    await this.db.run(
-      "UPDATE workspaces SET title = ?, description = ?, website_url = ? WHERE id = ?",
-      branding.title ?? null,
-      branding.description ?? null,
-      branding.websiteUrl ?? null,
-      workspaceId,
-    );
-  }
-
-  /** Sets (PNG, JPEG, WebP or SVG, up to MAX_ICON_BYTES) or clears (null) the connector icon. */
-  async setIcon(workspaceId: string, bytes: Uint8Array | null): Promise<void> {
-    if (!bytes) {
-      await this.db.run("UPDATE workspaces SET icon = NULL, icon_type = NULL, icon_hash = NULL WHERE id = ?", workspaceId);
-      return;
-    }
-    if (bytes.byteLength > MAX_ICON_BYTES) throw new RegistryError(413, `The icon is over ${MAX_ICON_BYTES / 1000} KB`);
-    const type = sniffIcon(bytes);
-    if (!type) throw new RegistryError(400, "The icon must be a PNG, JPEG, WebP or SVG image");
-    const data = Buffer.from(bytes);
-    const hash = createHash("sha256").update(data).digest("hex").slice(0, 16);
-    await this.db.run(
-      "UPDATE workspaces SET icon = ?, icon_type = ?, icon_hash = ? WHERE id = ?",
-      data.toString("base64"),
-      type,
-      hash,
-      workspaceId,
-    );
-  }
-
-  async icon(workspaceId: string): Promise<{ type: IconType; hash: string; bytes: Uint8Array } | undefined> {
-    const row = await this.db.get<{ icon: string | null; icon_type: IconType | null; icon_hash: string | null }>(
-      "SELECT icon, icon_type, icon_hash FROM workspaces WHERE id = ?",
-      workspaceId,
-    );
-    if (!row?.icon || !row.icon_type || !row.icon_hash) return undefined;
-    return { type: row.icon_type, hash: row.icon_hash, bytes: new Uint8Array(Buffer.from(row.icon, "base64")) };
-  }
-
-  /** A token row; without `token` it has no secret yet (see revealToken). */
-  private async insertToken(workspaceId: string, scope: Scope, name: string, environments?: string[], token?: string): Promise<string> {
+  /** Returns the plaintext token once; only its hash is stored. `environments` limits a publish token. */
+  async createToken(workspaceId: string, scope: Scope, name: string, environments?: string[]): Promise<string> {
     for (const environment of environments ?? []) await this.requireEnvironment(workspaceId, environment);
     await this.withinQuota(
       "tokens",
@@ -533,48 +276,17 @@ export class Store {
       "SELECT COUNT(*) AS n FROM tokens WHERE workspace_id = ?",
       workspaceId,
     );
-    const id = randomUUID();
+    const token = newSecret(scope);
     await this.db.run(
       "INSERT INTO tokens (id, workspace_id, name, scope, environments, hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-      id,
+      randomUUID(),
       workspaceId,
       name,
       scope,
       environments ? JSON.stringify(environments) : null,
-      token ? sha256(token) : null,
+      sha256(token),
       now(),
     );
-    return id;
-  }
-
-  /** Returns the plaintext token once; only its hash is stored. `environments` limits a publish token. */
-  async createToken(workspaceId: string, scope: Scope, name: string, environments?: string[]): Promise<string> {
-    const token = newSecret(scope);
-    await this.insertToken(workspaceId, scope, name, environments, token);
-    return token;
-  }
-
-  /** A token with no secret yet, for chat: the secret is made only when an admin reveals it in the view. Returns its id. */
-  addToken(workspaceId: string, scope: Scope, name: string, environments?: string[]): Promise<string> {
-    return this.insertToken(workspaceId, scope, name, environments);
-  }
-
-  /**
-   * Makes a token's secret and returns it, once; only its hash is stored. A token is revealed once: after
-   * that only `rotate` makes a new secret, and the old one stops working.
-   */
-  async revealToken(workspaceId: string, id: string, { rotate = false } = {}): Promise<string> {
-    const scope = await this.db.get<{ scope: Scope }>("SELECT scope FROM tokens WHERE workspace_id = ? AND id = ?", workspaceId, id);
-    if (!scope) throw new RegistryError(404, "No such token");
-    const token = newSecret(scope.scope);
-    // One conditional update, so two reveals of the same token can't both get a secret.
-    const { changes } = await this.db.run(
-      `UPDATE tokens SET hash = ? WHERE workspace_id = ? AND id = ?${rotate ? "" : " AND hash IS NULL"}`,
-      sha256(token),
-      workspaceId,
-      id,
-    );
-    if (!changes) throw new RegistryError(409, "This token was already revealed. Rotate it to get a new secret.");
     return token;
   }
 
@@ -585,18 +297,13 @@ export class Store {
       scope: Scope;
       environments: string | null;
       created_at: string;
-      revealed: number;
-    }>(
-      "SELECT id, name, scope, environments, created_at, hash IS NOT NULL AS revealed FROM tokens WHERE workspace_id = ? ORDER BY created_at",
-      workspaceId,
-    );
+    }>("SELECT id, name, scope, environments, created_at FROM tokens WHERE workspace_id = ? ORDER BY created_at", workspaceId);
     return rows.map((r) => ({
       id: r.id,
       name: r.name,
       scope: r.scope,
       environments: r.environments ? (JSON.parse(r.environments) as string[]) : null,
       createdAt: r.created_at,
-      revealed: Boolean(r.revealed),
     }));
   }
 
@@ -684,6 +391,7 @@ export class Store {
       now(),
     );
     if (!changes) throw new RegistryError(409, `Environment "${name}" already exists`);
+    await this.publisher(workspaceId).createEnvironment(name);
   }
 
   async environment(workspaceId: string, name: string): Promise<EnvironmentInfo | undefined> {
@@ -691,7 +399,7 @@ export class Store {
       this.db.get<EnvironmentRow>(`SELECT ${ENVIRONMENT_COLUMNS} FROM environments WHERE workspace_id = ? AND name = ?`, workspaceId, name),
       this.served(workspaceId, name),
     ]);
-    return row && environmentInfo(row, state);
+    return row && environmentInfo(row, state, this.manifestURL(workspaceId, name));
   }
 
   /** The workspace's environments with their refresh settings, prod first. */
@@ -702,7 +410,7 @@ export class Store {
       DEFAULT_ENVIRONMENT,
     );
     const states = await Promise.all(rows.map((row) => this.served(workspaceId, row.name)));
-    return rows.map((row, i) => environmentInfo(row, states[i]!));
+    return rows.map((row, i) => environmentInfo(row, states[i]!, this.manifestURL(workspaceId, row.name)));
   }
 
   /** Sets or clears (null) the URL app-mcp calls when what the environment serves changes. */
@@ -716,12 +424,10 @@ export class Store {
     );
   }
 
-  /** Turns the built-in render_form and render_chart on or off in an environment's end-user MCP. */
+  /** Turns the built-in render_form and render_chart on or off in an environment. */
   async setBuiltIns(workspaceId: string, name: string, enabled: boolean): Promise<void> {
     await this.requireEnvironment(workspaceId, name);
-    await this.edit(workspaceId, name, (state) => {
-      state.builtIns = enabled;
-    });
+    await this.publisher(workspaceId).setBuiltIns(name, enabled);
   }
 
   async setLastRefresh(workspaceId: string, name: string, result: LastRefresh): Promise<void> {
@@ -737,35 +443,34 @@ export class Store {
   async deleteEnvironment(workspaceId: string, name: string): Promise<void> {
     if (name === DEFAULT_ENVIRONMENT) throw new RegistryError(400, `${DEFAULT_ENVIRONMENT} can't be deleted`);
     await this.requireEnvironment(workspaceId, name);
-    const state = await this.served(workspaceId, name);
     await this.db.run("DELETE FROM environments WHERE workspace_id = ? AND name = ?", workspaceId, name);
-    await this.files.delete(environmentKey(workspaceId, name));
-    if (this.hosting)
-      for (const [component, { lines }] of Object.entries(state.components))
-        for (const line of Object.keys(lines)) await this.hosting.store.delete(pointerKey(workspaceId, name, component, Number(line)));
-    await this.hosting?.store.delete(pointerKey(workspaceId, name, VIEW_POINTER.name, VIEW_POINTER.line));
+    await this.publisher(workspaceId).deleteEnvironment(name);
   }
 
-  /** Whether the workspace published or saved anything. */
+  /**
+   * Whether the workspace published or saved anything. Every environment has a file from its creation,
+   * so an environment counts only once something changed it (its revision moved).
+   */
   private async hasFiles(workspaceId: string): Promise<boolean> {
-    return (await this.files.list(`w/${workspaceId}/`)).length > 0;
+    const keys = await this.files.list(`w/${workspaceId}/`);
+    if (keys.some((key) => !key.startsWith(`w/${workspaceId}/environments/`))) return true;
+    const states = await Promise.all((await this.listEnvironments(workspaceId)).map((name) => this.served(workspaceId, name)));
+    return states.some((state) => state.revision > 0);
   }
 
-  // Members (people managing a workspace through the registry MCP)
+  // Members: people who publish to a workspace, signed in with `app-mcp login`
 
   /**
    * Without a workspace: the person's active one, the one they joined or switched to last, so an accepted
    * invite or a new workspace wins.
    */
   async membership(userId: string, workspaceId?: string): Promise<Membership | undefined> {
-    // A deleted active environment falls back to prod.
-    const select = `SELECT m.workspace_id, m.role, e.name AS environment FROM members m
-      LEFT JOIN environments e ON e.workspace_id = m.workspace_id AND e.name = m.environment WHERE m.user_id = ?`;
-    type Row = { workspace_id: string; role: Role; environment: string | null };
+    const select = "SELECT m.workspace_id, m.role FROM members m WHERE m.user_id = ?";
+    type Row = { workspace_id: string; role: Role };
     const row = workspaceId
       ? await this.db.get<Row>(`${select} AND m.workspace_id = ?`, userId, workspaceId)
       : await this.db.get<Row>(`${select} ORDER BY ${ACTIVE_FIRST} LIMIT 1`, userId);
-    return row && { workspaceId: row.workspace_id, userId, role: row.role, environment: row.environment ?? DEFAULT_ENVIRONMENT };
+    return row && { workspaceId: row.workspace_id, userId, role: row.role };
   }
 
   /** A signed-in person's account, as better-auth keeps it. */
@@ -813,12 +518,8 @@ export class Store {
     );
     const workspace = await this.newWorkspace(name);
     await this.db.batch([...workspace.statements, this.memberStatement(workspace.id, user.id, "admin")]);
+    await this.publisher(workspace.id).createEnvironment(DEFAULT_ENVIRONMENT);
     return (await this.membership(user.id, workspace.id))!;
-  }
-
-  async setActiveEnvironment(workspaceId: string, userId: string, environment: string): Promise<void> {
-    await this.requireEnvironment(workspaceId, environment);
-    await this.db.run("UPDATE members SET environment = ? WHERE workspace_id = ? AND user_id = ?", environment, workspaceId, userId);
   }
 
   /** Joins (or changes the role in) a workspace; a new membership becomes the active one. */
@@ -969,41 +670,50 @@ export class Store {
     // The address reads as the person: /w/jakub/mcp rather than /w/jakubs-workspace/mcp.
     const workspace = await this.newWorkspace(`${user.name || user.email}'s workspace`, user.name || user.email.split("@")[0]!);
     await this.db.batch([...workspace.statements, this.memberStatement(workspace.id, user.id, "admin")]);
+    await this.publisher(workspace.id).createEnvironment(DEFAULT_ENVIRONMENT);
     return this.membership(user.id, workspace.id);
   }
 
-  // What an environment serves: one file, read whole and changed with a conditional write.
+  // What an environment serves: the workspace's files, written through @app-mcp/runtime's Publisher.
 
-  /** Everything the environment serves, every line of every component included. Empty until something is saved. */
-  async served(workspaceId: string, environment: string): Promise<EnvironmentFile> {
-    return (await readJson<EnvironmentFile>(this.files, environmentKey(workspaceId, environment))) ?? emptyEnvironment();
+  /** The publisher of one workspace's files. Environments must exist in the database before it writes to them. */
+  publisher(workspaceId: string): Publisher {
+    return new Publisher({
+      files: this.files,
+      hosting: this.hosting,
+      workspaceId,
+      views: this.views,
+      viewRuntime: this.viewRuntime,
+      environments: () => this.listEnvironments(workspaceId),
+      limits: this.quotas && {
+        components: this.quotas.components,
+        versionsPerDay: this.quotas.versionsPerDay,
+        workflows: this.quotas.workflows,
+      },
+      onChange: (change) => {
+        for (const listener of this.listeners) listener(change);
+      },
+    });
   }
 
-  /**
-   * Changes what an environment serves and bumps its revision in the same write, then tells listeners.
-   * `mutate` edits the state in place; when it changes nothing, nothing is written.
-   */
-  private async edit<R>(workspaceId: string, environment: string, mutate: (state: EnvironmentFile) => R | Promise<R>): Promise<R> {
-    let revision: number | undefined;
-    const result = await update<EnvironmentFile, R>(this.files, environmentKey(workspaceId, environment), async (current) => {
-      const state = current ?? emptyEnvironment();
-      const before = JSON.stringify(state);
-      const result = await mutate(state);
-      if (JSON.stringify(state) === before) {
-        revision = undefined;
-        return { result };
-      }
-      revision = ++state.revision;
-      return { next: state, result };
-    });
-    if (revision !== undefined) for (const listener of this.listeners) listener({ workspaceId, environment, revision });
-    return result;
+  /** Everything the environment serves, every line of every component included. Empty until something is saved. */
+  served(workspaceId: string, environment: string): Promise<EnvironmentFile> {
+    return this.publisher(workspaceId).served(environment);
+  }
+
+  /** Where @app-mcp/sdk reads the environment's manifest. */
+  manifestURL(workspaceId: string, environment: string): string {
+    return this.publisher(workspaceId).manifestURL(environment);
+  }
+
+  manifest(workspaceId: string, environment: string): Promise<EnvironmentManifest> {
+    return this.publisher(workspaceId).manifest(environment);
   }
 
   // Workflows: per environment, live in that environment on save.
 
-  async listWorkflows(workspaceId: string, environment: string): Promise<Workflow[]> {
-    return (await this.served(workspaceId, environment)).workflows;
+  listWorkflows(workspaceId: string, environment: string): Promise<Workflow[]> {
+    return this.publisher(workspaceId).listWorkflows(environment);
   }
 
   async getWorkflow(workspaceId: string, environment: string, name: string): Promise<Workflow | undefined> {
@@ -1013,25 +723,15 @@ export class Store {
   /** Creates or replaces a workflow. Returns true when it replaced an existing one. */
   async saveWorkflow(workspaceId: string, environment: string, workflow: Workflow): Promise<boolean> {
     await this.requireEnvironment(workspaceId, environment);
-    return this.edit(workspaceId, environment, (state) => {
-      const others = state.workflows.filter((w) => w.name !== workflow.name);
-      const existed = others.length !== state.workflows.length;
-      if (!existed && this.quotas && others.length >= this.quotas.workflows)
-        throw new RegistryError(403, `Quota reached: an environment has at most ${this.quotas.workflows} workflows. Delete some first.`);
-      checkInstructions(state.instructions, [...others, workflow]);
-      state.workflows = [...others, workflow].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-      return existed;
-    });
+    return this.publisher(workspaceId).saveWorkflow(environment, workflow);
   }
 
   async deleteWorkflow(workspaceId: string, environment: string, name: string): Promise<void> {
-    await this.edit(workspaceId, environment, (state) => {
-      if (!state.workflows.some((w) => w.name === name)) throw new RegistryError(404, `Workflow "${name}" not found in ${environment}`);
-      state.workflows = state.workflows.filter((w) => w.name !== name);
-    });
+    await this.requireEnvironment(workspaceId, environment);
+    await this.publisher(workspaceId).deleteWorkflow(environment, name);
   }
 
-  // Theme: per environment.
+  // Theme and instructions: per environment.
 
   async getTheme(workspaceId: string, environment: string): Promise<Theme | null> {
     return (await this.served(workspaceId, environment)).theme;
@@ -1039,12 +739,8 @@ export class Store {
 
   async setTheme(workspaceId: string, environment: string, theme: Theme | null): Promise<void> {
     await this.requireEnvironment(workspaceId, environment);
-    await this.edit(workspaceId, environment, (state) => {
-      state.theme = theme;
-    });
+    await this.publisher(workspaceId).setTheme(environment, theme);
   }
-
-  // Instructions: per environment, what its MCP helps with. Hosts get them with the workflows added.
 
   async getInstructions(workspaceId: string, environment: string): Promise<string | null> {
     return (await this.served(workspaceId, environment)).instructions;
@@ -1053,49 +749,12 @@ export class Store {
   /** Replaces the environment's instructions; null or blank clears them. */
   async setInstructions(workspaceId: string, environment: string, instructions: string | null): Promise<void> {
     await this.requireEnvironment(workspaceId, environment);
-    const text = instructions?.trim() || null;
-    await this.edit(workspaceId, environment, (state) => {
-      checkInstructions(text, state.workflows);
-      state.instructions = text;
-    });
+    await this.publisher(workspaceId).setInstructions(environment, instructions);
   }
 
   // Components: an append-only log of versions per component; environments point each line at one of them.
 
-  private async log(workspaceId: string, name: string): Promise<LogRecord[]> {
-    return (await readJson<ComponentLog>(this.files, logKey(workspaceId, name)))?.records ?? [];
-  }
-
-  private async componentNames(workspaceId: string): Promise<string[]> {
-    const prefix = `w/${workspaceId}/components/`;
-    return (await this.files.list(prefix)).map((key) => key.slice(prefix.length, -".json".length));
-  }
-
-  /** Refuses a new version once the workspace is at its caps. */
-  private async publishQuotas(workspaceId: string, isNew: boolean): Promise<void> {
-    if (!this.quotas) return;
-    const names = await this.componentNames(workspaceId);
-    if (isNew && names.length >= this.quotas.components)
-      throw new RegistryError(403, `Quota reached: a workspace has at most ${this.quotas.components} components.`);
-    const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-    const logs = await Promise.all(names.map((other) => this.log(workspaceId, other)));
-    if (logs.flat().filter((record) => record.at > since).length >= this.quotas.versionsPerDay)
-      throw new RegistryError(
-        403,
-        `Quota reached: a workspace publishes at most ${this.quotas.versionsPerDay} new versions in 24 hours. Try again later.`,
-      );
-  }
-
-  /**
-   * Publishes a bundle and points the environment at it. The registry picks the version:
-   * - the same bundle and manifest as a published version: that version again, so CI jobs can be re-run;
-   * - compatible with the line the environment serves (else with the newest line): that line's next revision,
-   *   which every message rendered on the line then shows;
-   * - breaking (`lineBreaks`): revision 1 of a new line. Messages rendered on older lines stay on them.
-   *
-   * `line` publishes to that line whatever the change (a fix for an older line) and leaves the line new
-   * messages use alone; `newLine` opens a line whatever the change.
-   */
+  /** Publishes a bundle and points the environment at it. The publisher picks the version (see Publisher.publish). */
   async publish(
     workspaceId: string,
     published: ComponentManifest,
@@ -1104,227 +763,31 @@ export class Store {
     options: PublishOptions = {},
   ): Promise<PublishResult> {
     await this.requireEnvironment(workspaceId, environment);
-    // `part` names files next to the manifest on the publisher's disk: here they are asset keys, kept on the record.
-    const { part: _files, ...manifest } = published;
-    const { name } = manifest;
-    const files = options.part;
-    if (isTool(manifest) && page === undefined) throw new RegistryError(400, `${name} has its own tool, so it needs its HTML page`);
-    if (isPart(manifest) && !files) throw new RegistryError(400, `${name} is a part, so it needs its part module`);
-    if (isPart(manifest) && !(this.hosting && this.viewRuntime))
-      throw new RegistryError(400, "This registry can't serve parts: it has no static hosting for their files");
-    // What a re-publish is compared with: what was built, before scripts and styles move out.
-    const built = isPart(manifest) ? [page ?? "", files!.js, files!.css ?? ""].join("\0") : page!;
-    const sourceHash = sha256(built).slice(0, 16);
-
-    let html: string | undefined;
-    let resourceMeta: Record<string, unknown> | undefined;
-    if (isTool(manifest)) {
-      const resource = this.hosting ? await externalize(page!, this.hosting) : { html: page! };
-      if (new TextEncoder().encode(resource.html).byteLength > MAX_BUNDLE_BYTES)
-        throw new RegistryError(
-          413,
-          this.hosting
-            ? `HTML shell exceeds ${MAX_BUNDLE_BYTES} bytes; move large inline markup into scripts or styles`
-            : `Bundle exceeds ${MAX_BUNDLE_BYTES} bytes`,
-        );
-      html = resource.html;
-      resourceMeta = componentMetadata(manifest.csp, resource._meta);
-    }
-    let part: PartKeys | undefined;
-    if (isPart(manifest)) {
-      const css = files!.css === undefined ? undefined : await putPartFile(this.hosting!, files!.css, "css");
-      part = { js: await putPartFile(this.hosting!, files!.js, "js"), ...(css ? { css } : {}) };
-    }
-    // A component that is only a part has no page: its hash is of its files.
-    const hash = html === undefined ? sha256(JSON.stringify(part)).slice(0, 16) : bundleHash(html, resourceMeta);
-    const json = JSON.stringify(manifest);
-    const serving = (await this.served(workspaceId, environment)).components[name]?.current ?? undefined;
-
-    let created = false;
-    let opened = false;
-    let warnings: string[] = [];
-    const record = await update<ComponentLog, LogRecord>(this.files, logKey(workspaceId, name), async (log) => {
-      const records = log?.records ?? [];
-      const lineOf = (r: LogRecord) => parseVersion(r.version).line;
-      const newestOf = (line: number) => records.filter((r) => lineOf(r) === line).at(-1);
-      const newestLine = Math.max(0, ...records.map(lineOf));
-      created = opened = false;
-      warnings = [];
-      if (options.line !== undefined && !newestOf(options.line))
-        throw new RegistryError(404, `${name} has no line ${options.line}. Its newest line is ${newestLine || "not published yet"}.`);
-
-      if (!options.newLine) {
-        const same = [...records]
-          .reverse()
-          .find(
-            (r) =>
-              r.sourceHash === sourceHash &&
-              JSON.stringify(r.manifest) === json &&
-              (options.line === undefined || lineOf(r) === options.line),
-          );
-        if (same) return { result: same };
-      }
-
-      let line: number | undefined;
-      if (options.newLine) line = newestLine + 1;
-      else if (options.line !== undefined) {
-        line = options.line;
-        warnings = lineBreaks(newestOf(line)!.manifest, manifest).map((issue) => `${issue} (published to line ${line} anyway)`);
-      } else {
-        // The line this environment serves first: a fix for it stays on it even after another environment moved on.
-        for (const candidate of new Set([serving, newestLine || undefined])) {
-          const newest = candidate === undefined ? undefined : newestOf(candidate);
-          if (!newest) continue;
-          const issues = lineBreaks(newest.manifest, manifest);
-          if (!issues.length) {
-            line = candidate;
-            break;
-          }
-          if (!warnings.length) warnings = issues.map((issue) => `${issue} (against ${newest.version})`);
-        }
-        if (line === undefined) line = newestLine + 1;
-        else warnings = [];
-      }
-      opened = newestLine > 0 && line > newestLine;
-      created = true;
-      await this.publishQuotas(workspaceId, records.length === 0);
-
-      const revision = (newestOf(line) ? parseVersion(newestOf(line)!.version).revision : 0) + 1;
-      const next: LogRecord = { version: `${line}.${revision}`, hash, sourceHash, manifest, ...(part ? { part } : {}), at: now() };
-      // The bundle is in place before the log names it, and the log before any environment points at it.
-      if (html !== undefined)
-        await this.files.put(bundleKey(workspaceId, hash), JSON.stringify({ html, ...(resourceMeta ? { _meta: resourceMeta } : {}) }));
-      return { next: { records: [...records, next] }, result: next };
-    });
-    return this.serve(workspaceId, name, environment, record, { created, opened, warnings, moveCurrent: options.line === undefined });
+    return this.publisher(workspaceId).publish(published, page, environment, options);
   }
 
-  /**
-   * Points a line of the environment at a version, then its public pointer. Publishing what the
-   * environment already serves changes nothing but still rewrites the pointer, so a publish whose last
-   * step failed is finished by running it again.
-   */
-  private async serve(
-    workspaceId: string,
-    name: string,
-    environment: string,
-    record: LogRecord,
-    result: { created: boolean; opened: boolean; warnings: string[]; moveCurrent: boolean },
-  ): Promise<PublishResult> {
-    const { line } = parseVersion(record.version);
-    await this.edit(workspaceId, environment, (state) => {
-      const entry = (state.components[name] ??= { current: null, lines: {} });
-      entry.lines[line] = {
-        version: record.version,
-        hash: record.hash,
-        manifest: record.manifest,
-        ...(record.part ? { part: record.part } : {}),
-      };
-      if (result.moveCurrent || entry.current === null) entry.current = line;
-    });
-    if (this.hosting && isTool(record.manifest)) {
-      const bundle = await this.resource(workspaceId, record.hash);
-      if (!bundle) throw new RegistryError(500, `The bundle of ${name}@${record.version} is missing`);
-      await writePointer(this.hosting, pointerKey(workspaceId, environment, name, line), bundle.html);
-    }
-    await this.pointView(workspaceId, environment);
-    return {
-      version: record.version,
-      line,
-      hash: record.hash,
-      created: result.created,
-      opened: result.opened,
-      environment,
-      environments: await this.servedVersions(workspaceId, name),
-      warnings: result.warnings,
-    };
-  }
-
-  /**
-   * Points the environment's `render_view` page at the parts it serves now. The page is one pointer, so
-   * every view, in new messages and old ones, loads the current parts within the pointer's max age.
-   */
-  private async pointView(workspaceId: string, environment: string): Promise<void> {
-    const hosting = this.hosting;
-    if (!hosting || !this.viewRuntime) return;
-    const parts = servedParts(await this.served(workspaceId, environment));
-    const key = pointerKey(workspaceId, environment, VIEW_POINTER.name, VIEW_POINTER.line);
-    if (!Object.keys(parts).length) return hosting.store.delete(key);
-    const { html } = viewDocument({
-      shared: assetURL(hosting, viewRuntimeKey(this.viewRuntime, "")),
-      parts: Object.fromEntries(
-        Object.entries(parts).map(([name, part]) => [
-          name,
-          { js: assetURL(hosting, part.js), ...(part.css ? { css: assetURL(hosting, part.css) } : {}) },
-        ]),
-      ),
-    });
-    await writePointer(hosting, key, html);
-  }
-
-  /** The version of the component each environment gives new messages, prod first. */
-  private async servedVersions(workspaceId: string, name: string): Promise<Record<string, string>> {
-    const environments = await this.listEnvironments(workspaceId);
-    const states = await Promise.all(environments.map((environment) => this.served(workspaceId, environment)));
-    const versions: Record<string, string> = {};
-    environments.forEach((environment, i) => {
-      const version = currentLine(states[i]!.components[name])?.version;
-      if (version) versions[environment] = version;
-    });
-    return versions;
-  }
-
-  /** Points an environment at a version that's already published: the same bundle, no rebuild. New messages use its line. */
+  /** Points an environment at a version that's already published: the same bundle, no rebuild. */
   async deployVersion(workspaceId: string, name: string, version: string, environment: string): Promise<PublishResult> {
     await this.requireEnvironment(workspaceId, environment);
-    const records = await this.log(workspaceId, name);
-    if (!records.length) throw new RegistryError(404, `Component "${name}" not found`);
-    const record = records.find((r) => r.version === version);
-    if (!record) throw new RegistryError(404, `${name}@${version} isn't published`);
-    return this.serve(workspaceId, name, environment, record, { created: false, opened: false, warnings: [], moveCurrent: true });
+    return this.publisher(workspaceId).deployVersion(name, version, environment);
   }
 
-  /**
-   * Stops offering a component in an environment: its tool goes away. Its versions stay published, so
-   * `publish <name>@<version>` serves one again, and messages already rendered keep loading their line.
-   */
+  /** Stops offering a component in an environment. Its versions stay published. */
   async removeComponent(workspaceId: string, name: string, environment: string): Promise<void> {
     await this.requireEnvironment(workspaceId, environment);
-    await this.edit(workspaceId, environment, (state) => {
-      const entry = state.components[name];
-      if (!entry || entry.current === null) throw new RegistryError(404, `${environment} doesn't serve "${name}"`);
-      entry.current = null;
-    });
-    await this.pointView(workspaceId, environment);
+    await this.publisher(workspaceId).removeComponent(name, environment);
   }
 
-  async listComponents(workspaceId: string): Promise<ComponentSummary[]> {
-    const [names, environments] = await Promise.all([this.componentNames(workspaceId), this.listEnvironments(workspaceId)]);
-    const [logs, states] = await Promise.all([
-      Promise.all(names.map((name) => this.log(workspaceId, name))),
-      Promise.all(environments.map((environment) => this.served(workspaceId, environment))),
-    ]);
-    return names.map((name, i) => {
-      const serving: Record<string, string> = {};
-      environments.forEach((environment, e) => {
-        const version = currentLine(states[e]!.components[name])?.version;
-        if (version) serving[environment] = version;
-      });
-      return {
-        name,
-        environments: serving,
-        versions: logs[i]!.map((r) => r.version).sort((a, b) => compareVersions(b, a)),
-      };
-    });
+  listComponents(workspaceId: string): Promise<ComponentSummary[]> {
+    return this.publisher(workspaceId).listComponents();
   }
 
-  async catalog(workspaceId: string, environment: string): Promise<Catalog> {
-    return toCatalog(environment, await this.served(workspaceId, environment));
+  catalog(workspaceId: string, environment: string): Promise<Catalog> {
+    return this.publisher(workspaceId).catalog(environment);
   }
 
-  /** A bundle by content hash. Looked up within the caller's workspace only: no cross-tenant sharing by hash. */
-  async resource(workspaceId: string, hash: string): Promise<UiDocument | undefined> {
-    if (!/^[a-f0-9]{16}$/.test(hash)) return undefined;
-    return readJson<UiDocument>(this.files, bundleKey(workspaceId, hash));
+  /** A bundle by content hash, within the caller's workspace only. */
+  resource(workspaceId: string, hash: string): Promise<UiDocument | undefined> {
+    return this.publisher(workspaceId).resource(hash);
   }
 }

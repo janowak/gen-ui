@@ -1,10 +1,10 @@
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { NO_DATA_TOOLS_META_KEY, PREVIEW_META_KEY, THEME_META_KEY, VIEW_CONTENT_KEY, VIEW_ID_META_KEY } from "@app-mcp/format";
+import { MANIFEST_FORMAT, NO_DATA_TOOLS_META_KEY, THEME_META_KEY, VIEW_CONTENT_KEY, VIEW_ID_META_KEY } from "@app-mcp/format";
 import { Client } from "@modelcontextprotocol/client";
 import { InMemoryTransport, McpServer } from "@modelcontextprotocol/server";
 import { beforeAll, describe, expect, it } from "vitest";
-import { mountAppMcp, type CatalogSource } from "./runtime.js";
+import { buildManifest, mountAppMcp, type CatalogSource } from "./runtime.js";
 import { viewBundles } from "./views.js";
 
 const require = createRequire(import.meta.url);
@@ -57,7 +57,6 @@ describe("mountAppMcp", () => {
   it("returns the theme in _meta and a fresh render id in structuredContent and _meta", async () => {
     const result = await client.callTool({ name: "render_form", arguments: form });
     expect(result.isError).toBeFalsy();
-    expect(result._meta).not.toHaveProperty(PREVIEW_META_KEY);
     expect(result._meta).not.toHaveProperty(NO_DATA_TOOLS_META_KEY);
     expect(result._meta?.[THEME_META_KEY]).toEqual({ light: { primary: "#4f46e5" } });
 
@@ -65,19 +64,6 @@ describe("mountAppMcp", () => {
     expect(result._meta?.[VIEW_ID_META_KEY]).toMatch(/^[0-9a-f-]{36}$/);
     expect(again._meta?.[VIEW_ID_META_KEY]).not.toBe(result._meta?.[VIEW_ID_META_KEY]);
     expect(result.structuredContent).toEqual({ [VIEW_CONTENT_KEY]: { id: result._meta?.[VIEW_ID_META_KEY] } });
-  });
-
-  it("names tools preview_* in preview mode and flags their results as previews", async () => {
-    const server = new McpServer({ name: "preview", version: "1.0.0" });
-    await mountAppMcp(server, { views, preview: true });
-    const [a, b] = InMemoryTransport.createLinkedPair();
-    const previewClient = new Client({ name: "c", version: "1.0.0" });
-    await Promise.all([server.connect(b), previewClient.connect(a)]);
-    const names = (await previewClient.listTools()).tools.map((t) => t.name);
-    expect(names).toEqual(expect.arrayContaining(["preview_form", "preview_chart"]));
-    expect(names).not.toContain("render_form");
-    const result = await previewClient.callTool({ name: "preview_form", arguments: form });
-    expect(result._meta?.[PREVIEW_META_KEY]).toBe(true);
   });
 
   it("suffixes tool names and titles outside prod, so an environment's connector can sit next to prod's", async () => {
@@ -155,7 +141,7 @@ describe("workflows", () => {
     }),
   });
 
-  async function connectWith(options: { environment?: string; preview?: boolean } = {}) {
+  async function connectWith(options: { environment?: string } = {}) {
     const server = new McpServer({ name: "workflows", version: "1.0.0" });
     await mountAppMcp(server, { views, registry: source(), ...options });
     const [a, b] = InMemoryTransport.createLinkedPair();
@@ -183,12 +169,19 @@ describe("workflows", () => {
     expect((await c.listTools()).tools.map((t) => t.name)).not.toContain("use_recipe");
   });
 
-  it("suffixes command names outside prod and leaves them out of previews", async () => {
-    expect((await (await connectWith({ environment: "staging" })).listPrompts()).prompts.map((p) => [p.name, p.title])).toEqual([
-      ["create_order_staging", "New order (staging)"],
-    ]);
-    const preview = await connectWith({ preview: true });
-    expect(preview.getServerCapabilities()?.prompts).toBeUndefined();
+  it("suffixes command names and titles outside prod", async () => {
+    const staging = await connectWith({ environment: "staging" });
+    expect((await staging.listPrompts()).prompts.map((p) => [p.name, p.title])).toEqual([["create_order_staging", "New order (staging)"]]);
+    const prompt = await staging.getPrompt({ name: "create_order_staging", arguments: { customer: "Globex", notes: " " } });
+    expect((prompt.messages[0]!.content as { text: string }).text).toBe(`${createOrder.instructions}\n\ncustomer: Globex`);
+  });
+
+  it("puts workflows without params in the manifest's instructions", async () => {
+    const manifest = buildManifest(await source().snapshot("prod"), { views });
+    expect(manifest.prompts.map((p) => p.name)).toEqual(["create_order"]);
+    expect(manifest.instructions).toContain("### feedback");
+    expect(manifest.instructions).toContain(feedback.instructions);
+    expect(manifest.instructions).not.toContain("### create_order");
   });
 });
 
@@ -211,8 +204,10 @@ describe("components", () => {
         components: [{ name: "rating", version, ref, hash: `hash-${ref}`, manifest }],
       },
       bundles: { rating: bundles[ref]! },
+      // Every line seen, the current one included: buildManifest keeps only the ones no tool points at.
+      lines: { "rating/1": bundles["1"]!, "rating/2": bundles["2"]! },
+      revision: Number(ref),
     }),
-    bundle: async (name, r) => (name === "rating" ? bundles[r] : undefined),
   });
 
   async function connectTo(server: McpServer) {
@@ -222,7 +217,7 @@ describe("components", () => {
     return client;
   }
 
-  it("serves older lines through the source's bundle lookup", async () => {
+  it("serves older lines from the snapshot's lines through the component line template", async () => {
     const server = new McpServer({ name: "test", version: "1.0.0" });
     await mountAppMcp(server, { views, registry: source("2", "2.1") });
     const c = await connectTo(server);
@@ -231,6 +226,39 @@ describe("components", () => {
     const old = await c.readResource({ uri: "ui://app-mcp/c/rating/1" });
     expect((old.contents[0] as { text: string }).text).toBe("<p>rating 1.3</p>");
     await expect(c.readResource({ uri: "ui://app-mcp/c/rating/9" })).rejects.toThrow();
+    // The current line is a listed resource; older lines are only read through the template.
+    expect((await c.listResources()).resources.map((r) => r.uri)).toContain("ui://app-mcp/c/rating/2");
+    expect((await c.listResources()).resources.map((r) => r.uri)).not.toContain("ui://app-mcp/c/rating/1");
+  });
+
+  it("builds a manifest with revision, older lines but not the current one, and component tools", async () => {
+    const built = buildManifest(await source("2", "2.1").snapshot("prod"), { views, environment: "staging", dataTools: false });
+    expect(built).toMatchObject({ format: MANIFEST_FORMAT, environment: "staging", revision: 2, dataTools: false, theme: null });
+    expect(Object.keys(built.lines)).toEqual(["rating/1"]);
+    expect(built.lines["rating/1"]).toMatchObject({ uri: "ui://app-mcp/c/rating/1", text: "<p>rating 1.3</p>" });
+    expect(built.tools.find((t) => t.name === "render_rating_staging")).toEqual({
+      name: "render_rating_staging",
+      title: "rating (staging)",
+      description: manifest.description,
+      inputSchema: manifest.props,
+      _meta: { ui: { resourceUri: "ui://app-mcp/c/rating/2" }, "ui/resourceUri": "ui://app-mcp/c/rating/2" },
+      run: { kind: "component", title: "rating" },
+    });
+    expect(built.tools.map((t) => t.run.kind)).toEqual(["form", "chart", "component"]);
+    // JSON all the way through: the SDK reads it from a file.
+    expect(JSON.parse(JSON.stringify(built))).toEqual(built);
+  });
+
+  it("calls a component tool with the render id and rejects arguments that don't match its props", async () => {
+    const server = new McpServer({ name: "test", version: "1.0.0" });
+    await mountAppMcp(server, { views, registry: source("2", "2.1") });
+    const c = await connectTo(server);
+    const ok = await c.callTool({ name: "render_rating", arguments: { question: "How was it?" } });
+    expect(ok.isError).toBeFalsy();
+    expect(ok.structuredContent).toEqual({ [VIEW_CONTENT_KEY]: { id: ok._meta?.[VIEW_ID_META_KEY] } });
+    expect((ok.content as { text: string }[])[0]!.text).toBe("Showing rating.");
+    const bad = await c.callTool({ name: "render_rating", arguments: {} });
+    expect(bad.isError).toBe(true);
   });
 
   it("remove() takes everything off the server, so it can be mounted again with a new snapshot", async () => {

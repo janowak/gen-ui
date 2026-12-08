@@ -27,14 +27,13 @@ function openBrowser(url: string) {
     .unref();
 }
 
-/** A workspace the person is in, with its end-user MCP in prod: what customers add as a connector. */
+/** A workspace the person is in. */
 export interface LoginWorkspace {
   id: string;
   name: string;
-  /** Its address, /w/<slug>/mcp: what `app-mcp use` takes. */
+  /** Its short name: what `app-mcp use` takes. */
   slug: string;
   role: "admin" | "member";
-  mcp: string;
 }
 
 export interface LoginResult {

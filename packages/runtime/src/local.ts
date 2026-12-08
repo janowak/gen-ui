@@ -146,6 +146,7 @@ export async function readWorkflowDir(dir: string): Promise<WorkflowFile[]> {
     paths.push(...entries.filter((entry) => entry.endsWith(WORKFLOW_FILE)).map((entry) => resolve(folder, entry)));
   }
   const files = await Promise.all(paths.sort().map((path) => readWorkflowFile(path)));
+  /** Each workflow name with the file it came from: two files with one name are an error. */
   const seen = new Map<string, string>();
   for (const { workflow, path } of files) {
     const other = seen.get(workflow.name);
@@ -309,11 +310,12 @@ function describe(before: State, after: State): string[] {
 export async function localCatalog(options: LocalCatalogOptions): Promise<LocalCatalog> {
   let state = await load(options);
   let revision = 1;
+  /** Every build seen since start, by `<name>/<hash>`: messages rendered before a rebuild keep loading. */
   const seen = new Map<string, string>();
   const partFiles = new Map<string, string>();
   const remember = () =>
     state.components.forEach((c) => {
-      if (c.html !== undefined) seen.set(c.hash, c.html);
+      if (c.html !== undefined) seen.set(`${c.manifest.name}/${c.hash}`, c.html);
       if (c.part) partFiles.set(`${c.part.jsHash}.js`, c.part.js);
       if (c.part?.css !== undefined) partFiles.set(`${c.part.cssHash}.css`, c.part.css);
     });
@@ -345,12 +347,9 @@ export async function localCatalog(options: LocalCatalogOptions): Promise<LocalC
         };
       }
       const view = assets && Object.keys(parts).length ? viewDocument({ shared: assets.shared, parts }) : undefined;
-      return { catalog, bundles, view };
+      return { catalog, bundles, view, lines: Object.fromEntries(seen), revision };
     },
     partFile: (name) => partFiles.get(name),
-    async bundle(_name, hash) {
-      return seen.get(hash);
-    },
     async reload() {
       const next = await load(options);
       const lines = describe(state, next);

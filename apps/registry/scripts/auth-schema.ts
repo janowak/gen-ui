@@ -5,7 +5,6 @@ import { DatabaseSync } from "node:sqlite";
 import { getMigrations } from "better-auth/db/migration";
 import { authOptions, type AuthConfig } from "../src/auth.js";
 import type { Database } from "../src/db.js";
-import type { Store } from "../src/store.js";
 
 // Every plugin on, so the schema has every table any configuration uses.
 const config: AuthConfig = {
@@ -18,10 +17,9 @@ const config: AuthConfig = {
   google: { clientId: "-", clientSecret: "-" },
   oidc: { name: "SSO", issuer: "https://idp.invalid", clientId: "-", clientSecret: "-" },
   password: true,
-  dynamicRegistration: true,
 };
 const db = { auth: new DatabaseSync(":memory:") } as Database;
-const options = authOptions(db, {} as Store, config, fetch);
+const options = authOptions(db, config);
 const sql = await (await getMigrations(options)).compileMigrations();
 
 const target = new URL("../migrations/0002_better_auth.sql", import.meta.url);

@@ -57,7 +57,7 @@ loadPreset();
 document.body.dataset.theme = themeSelect.value;
 themeSelect.onchange = () => (document.body.dataset.theme = themeSelect.value);
 
-// Servers that require OAuth (the registry MCP) trigger the sign-in flow on 401, like Claude's connectors.
+// Servers that require OAuth trigger the sign-in flow on 401, like Claude's connectors.
 const oauth = new PlaygroundOAuth(SERVER_URL);
 const transport = () => new StreamableHTTPClientTransport(new URL(SERVER_URL), { authProvider: oauth });
 if (callback) await transport().finishAuth(callback);

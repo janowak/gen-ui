@@ -1,9 +1,9 @@
 {
   "name": "@app-mcp/runtime",
   "version": "0.7.0",
-  "description": "app-mcp end-user tools on an MCP server: forms, charts, your components and workflows",
+  "description": "app-mcp runtime: environment manifests, local serving and publishing into registry files",
   "type": "module",
-  "license": "FSL-1.1-Apache-2.0",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/janowak/gen-ui.git",
@@ -29,6 +29,14 @@
     "./serve": {
       "types": "./dist/serve.d.ts",
       "default": "./dist/serve.js"
+    },
+    "./publish": {
+      "types": "./dist/publish/index.d.ts",
+      "default": "./dist/publish/index.js"
+    },
+    "./publish/node": {
+      "types": "./dist/publish/node.d.ts",
+      "default": "./dist/publish/node.js"
     }
   },
   "files": [
@@ -47,7 +55,9 @@
     "@modelcontextprotocol/ext-apps": "^2.0.3",
     "@modelcontextprotocol/server": "^2.3.1",
     "yaml": "^2.9.1",
-    "zod": "^4.6.7"
+    "zod": "^4.6.7",
+    "@app-mcp/sdk": "workspace:^",
+    "parse5": "^8.1.0"
   },
   "devDependencies": {
     "@modelcontextprotocol/client": "^2.3.1",

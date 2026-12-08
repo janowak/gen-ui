@@ -1,31 +1,23 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { serve, type ServerType } from "@hono/node-server";
-import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
-import type { AddressInfo } from "node:net";
-import { MAX_BUNDLE_BYTES } from "@app-mcp/format";
+import { beforeAll, describe, expect, it } from "vitest";
+import { MAX_BUNDLE_BYTES, type EnvironmentManifest } from "@app-mcp/format";
+import { externalize, manifestKey, pointerKey, type StaticAssetStore } from "@app-mcp/runtime/publish";
+import { fileAssetStore } from "@app-mcp/runtime/publish/node";
 import { createRegistryApp } from "./app.js";
-import { loadAssets, testDatabase } from "./testing.js";
-import { externalize, pointerKey, type StaticAssetStore } from "./static-assets.js";
-import { fileAssetStore } from "./static-assets-node.js";
-import { hostViews } from "./views.js";
+import { memoryAssetStore, TEST_PAGES, testBuiltIns, testDatabase, testRegistry } from "./testing.js";
 
 function memoryStore() {
-  const objects = new Map<string, { body: Uint8Array; contentType: string }>();
-  const store: StaticAssetStore = {
-    async put(key, body, contentType) {
-      objects.set(key, { body, contentType });
-    },
-    async get(key) {
-      return objects.get(key);
-    },
-    async delete(key) {
-      objects.delete(key);
-    },
-  };
-  return { store, objects };
+  const store = memoryAssetStore();
+  return { store, objects: store.objects };
+}
+
+/** The environment's manifest as @app-mcp/sdk reads it from static hosting. */
+async function readManifest(app: { request(path: string): Response | Promise<Response> }, workspace: string, environment = "prod") {
+  const response = await app.request(`/assets/${manifestKey(workspace, environment)}`);
+  expect(response.status).toBe(200);
+  return (await response.json()) as EnvironmentManifest;
 }
 
 it("extracts scripts/styles exactly, preserves JSON and adds only the static origin", async () => {
@@ -68,12 +60,10 @@ it("publishes local files atomically under concurrent writes", async () => {
   }
 });
 
-describe("static publishing and MCP resources", () => {
-  let server: ServerType;
-  let base: string;
+describe("static publishing and manifests", () => {
   let workspace: string;
   let token: string;
-  let instance: ReturnType<typeof createRegistryApp>;
+  let instance: Awaited<ReturnType<typeof testRegistry>>;
   const { store: assetStore, objects } = memoryStore();
   let failWrites: "all" | "pointers" | undefined;
   const storage: StaticAssetStore = {
@@ -106,28 +96,20 @@ describe("static publishing and MCP resources", () => {
     expect(written).not.toBeNull();
     return JSON.parse(written![1]!) as string;
   }
-  async function host<T>(run: (client: Client) => Promise<T>, path = "/w/static/mcp"): Promise<T> {
-    const client = new Client({ name: "host", version: "1" });
-    await client.connect(new StreamableHTTPClientTransport(new URL(`${base}${path}`)));
-    try {
-      return await run(client);
-    } finally {
-      await client.close();
-    }
+  /** A line's `ui://` document as the environment's manifest has it: a current tool's resource, or an older line. */
+  async function lineDocument(line: number, environment = "prod") {
+    const served = await readManifest(instance.app, workspace, environment);
+    const uri = `ui://app-mcp/c/static_test/${line}`;
+    const document = served.resources.find((r) => r.uri === uri) ?? served.lines[`static_test/${line}`];
+    expect(document).toBeDefined();
+    return { text: document!.text, _meta: document!._meta };
   }
-  const lineDocument = (line: number, path?: string) =>
-    host(async (client) => (await client.readResource({ uri: `ui://app-mcp/c/static_test/${line}` })).contents[0]!, path);
 
   beforeAll(async () => {
-    const assets = await hostViews(await loadAssets(), staticHosting);
-    instance = createRegistryApp(await testDatabase(), { assets, staticHosting, baseURL: "https://api.app-mcp.com" });
+    instance = await testRegistry({ hosting: staticHosting, baseURL: "https://api.app-mcp.com" });
     workspace = await instance.store.createWorkspace("static");
     token = await instance.store.createToken(workspace, "publish", "ci");
-    server = serve({ fetch: instance.app.fetch, port: 0 });
-    await new Promise((resolve) => server.once("listening", resolve));
-    base = `http://localhost:${(server.address() as AddressInfo).port}`;
   });
-  afterAll(() => server?.close());
 
   it("accepts a component beyond the row limit: its scripts and styles become immutable files", async () => {
     const response = await publish(large);
@@ -191,29 +173,32 @@ describe("static publishing and MCP resources", () => {
   it("keeps pointers apart per environment, and deletes them with it", async () => {
     await instance.store.createEnvironment(workspace, "staging");
     await instance.store.deployVersion(workspace, "static_test", "1.2", "staging");
-    expect((await lineDocument(1, "/w/static/staging/mcp")).text).toContain(pointerPath(1, "staging"));
+    expect((await lineDocument(1, "staging")).text).toContain(pointerPath(1, "staging"));
     expect(await pointed(1, "staging")).toContain('<div id="b">');
     expect(await pointed(1)).toContain('<div id="b2">');
     await instance.store.deleteEnvironment(workspace, "staging");
     expect((await instance.app.request(pointerPath(1, "staging"))).status).toBe(404);
+    expect((await instance.app.request(`/assets/${manifestKey(workspace, "staging")}`)).status).toBe(404);
   });
 
   it("keeps CSP on the built-in views", async () => {
-    await host(async (client) => {
-      const tools = (await client.listTools()).tools;
-      for (const name of ["render_form", "render_chart"]) {
-        const uri = (tools.find((t) => t.name === name)!._meta!.ui as { resourceUri: string }).resourceUri;
-        const content = (await client.readResource({ uri })).contents[0]!;
-        expect(content._meta).toEqual(CSP);
-        expect(content.text).toContain("https://assets.app-mcp.com/assets/");
-      }
-    });
+    const served = await readManifest(instance.app, workspace);
+    for (const name of ["render_form", "render_chart"]) {
+      const uri = (served.tools.find((t) => t.name === name)!._meta.ui as { resourceUri: string }).resourceUri;
+      const content = served.resources.find((r) => r.uri === uri)!;
+      expect(content._meta).toEqual(CSP);
+      expect(content.text).toContain("https://assets.app-mcp.com/assets/");
+    }
   });
 
   it("exposes only assets and pointers on a dedicated asset hostname", async () => {
     expect((await instance.app.request("https://assets.app-mcp.com/health")).status).toBe(404);
     expect((await instance.app.request("https://assets.app-mcp.com/v1/components")).status).toBe(404);
     expect((await instance.app.request(`https://assets.app-mcp.com${pointerPath(1)}`)).status).toBe(200);
+    expect((await instance.app.request(`https://assets.app-mcp.com/assets/${manifestKey(workspace, "prod")}`)).status).toBe(200);
+    expect(
+      (await instance.app.request(`https://assets.app-mcp.com/assets/${manifestKey(workspace, "prod")}`, { method: "POST" })).status,
+    ).toBe(404);
     expect((await instance.app.request("/assets/not-a-hash.js")).status).toBe(404);
     expect((await instance.app.request(`/assets/p/${workspace}/prod/static_test/1.json`)).status).toBe(404);
     expect((await instance.app.request(`/assets/p/${workspace}/prod/static_test/x.js`)).status).toBe(404);
@@ -253,11 +238,9 @@ describe("static publishing and MCP resources", () => {
 });
 
 describe("parts and render_view", () => {
-  let server: ServerType;
-  let base: string;
   let workspace: string;
   let token: string;
-  let instance: ReturnType<typeof createRegistryApp>;
+  let instance: Awaited<ReturnType<typeof testRegistry>>;
   const { store } = memoryStore();
   const staticHosting = { baseURL: "https://assets.app-mcp.com/assets/", store };
   const note = {
@@ -284,27 +267,15 @@ describe("parts and render_view", () => {
       imports: (JSON.parse(/<script type="importmap">(.*?)<\/script>/.exec(html)![1]!) as { imports: Record<string, string> }).imports,
     };
   }
-  async function host<T>(run: (client: Client) => Promise<T>): Promise<T> {
-    const client = new Client({ name: "host", version: "1" });
-    await client.connect(new StreamableHTTPClientTransport(new URL(`${base}/w/parts/mcp`)));
-    try {
-      return await run(client);
-    } finally {
-      await client.close();
-    }
-  }
+  /** The tools the environment's manifest gives servers. */
+  const tools = async () => (await readManifest(instance.app, workspace)).tools;
   const path = (url: string) => new URL(url).pathname;
 
   beforeAll(async () => {
-    const assets = await hostViews(await loadAssets(), staticHosting);
-    instance = createRegistryApp(await testDatabase(), { assets, staticHosting, baseURL: "https://api.app-mcp.com" });
+    instance = await testRegistry({ hosting: staticHosting, baseURL: "https://api.app-mcp.com" });
     workspace = await instance.store.createWorkspace("parts");
     token = await instance.store.createToken(workspace, "publish", "ci");
-    server = serve({ fetch: instance.app.fetch, port: 0 });
-    await new Promise((resolve) => server.once("listening", resolve));
-    base = `http://localhost:${(server.address() as AddressInfo).port}`;
   });
-  afterAll(() => server?.close());
 
   it("publishes a component that is only a part: its files become assets, and it gets no tool of its own", async () => {
     const response = await publish({ manifest: note, part: { js: "export default 1;", css: ".note{}" } });
@@ -326,21 +297,19 @@ describe("parts and render_view", () => {
     expect(imports.react).toMatch(/\/assets\/v\/[a-f0-9]{16}\/react\.js$/);
     expect(await (await instance.app.request(path(imports.react!))).text()).toContain("useState");
 
-    await host(async (client) => {
-      const names = (await client.listTools()).tools.map((tool) => tool.name);
-      expect(names).toContain("render_view");
-      expect(names).not.toContain("render_note");
-    });
+    const names = (await tools()).map((tool) => tool.name);
+    expect(names).toContain("render_view");
+    expect(names).not.toContain("render_note");
     // The catalog keeps asset keys, not the publisher's file names.
     expect((await instance.store.catalog(workspace, "prod")).components[0]!.manifest).not.toHaveProperty("part");
   });
 
   it("gives hosts one view page that never changes; its pointer follows what the environment serves", async () => {
-    const document = () =>
-      host(async (client) => {
-        const tool = (await client.listTools()).tools.find((t) => t.name === "render_view")!;
-        return (await client.readResource({ uri: (tool._meta!.ui as { resourceUri: string }).resourceUri })).contents[0]!;
-      });
+    const document = async () => {
+      const served = await readManifest(instance.app, workspace);
+      const tool = served.tools.find((t) => t.name === "render_view")!;
+      return served.resources.find((r) => r.uri === (tool._meta.ui as { resourceUri: string }).resourceUri)!;
+    };
     const before = await document();
     expect(before.text).toContain(`https://assets.app-mcp.com${viewPointer()}`);
     expect(before._meta).toEqual({
@@ -359,17 +328,13 @@ describe("parts and render_view", () => {
     const both = await publish({ manifest: badge, html: "<html><body>badge</body></html>", part: { js: "export default 3;" } });
     expect(both.status).toBe(201);
     expect(Object.keys((await page()).parts)).toEqual(["badge", "note"]);
-    await host(async (client) => expect((await client.listTools()).tools.map((t) => t.name)).toContain("render_badge"));
+    expect((await tools()).map((t) => t.name)).toContain("render_badge");
   });
 
-  it("checks a view against the parts the environment serves", async () => {
-    await host(async (client) => {
-      expect(
-        (await client.callTool({ name: "render_view", arguments: { parts: [{ component: "note", props: { text: "hi" } }] } })).isError,
-      ).toBeFalsy();
-      const bad = await client.callTool({ name: "render_view", arguments: { parts: [{ component: "gone" }] } });
-      expect((bad.content as { text: string }[])[0]!.text).toContain('there is no part "gone". Parts: badge, note.');
-    });
+  it("lists the parts the environment serves on render_view, for servers to check views against", async () => {
+    const view = (await tools()).find((t) => t.name === "render_view")!;
+    expect(view.run).toMatchObject({ kind: "view", parts: [{ name: "badge" }, { name: "note" }] });
+    expect(view.description).toContain("note");
   });
 
   it("drops render_view and the pointer when the last part leaves the environment", async () => {
@@ -377,7 +342,7 @@ describe("parts and render_view", () => {
     expect(Object.keys((await page()).parts)).toEqual(["note"]);
     await instance.store.removeComponent(workspace, "note", "prod");
     expect((await instance.app.request(viewPointer())).status).toBe(404);
-    await host(async (client) => expect((await client.listTools()).tools.map((t) => t.name)).not.toContain("render_view"));
+    expect((await tools()).map((t) => t.name)).not.toContain("render_view");
   });
 
   it("refuses a part without its module, a page-less tool, and parts where files can't be served", async () => {
@@ -385,7 +350,10 @@ describe("parts and render_view", () => {
     expect((await publish({ manifest: { ...note, surfaces: ["tool", "part"] }, part: { js: "x" } })).status).toBe(400);
     expect((await publish({ manifest: { ...note, name: "view" }, part: { js: "x" } })).status).toBe(400);
 
-    const plain = createRegistryApp(await testDatabase(), { assets: await loadAssets() });
+    // Built-ins hosted without the render_view runtime: parts have nothing to load them.
+    const hosting = { baseURL: "http://localhost/assets/", store: memoryAssetStore() };
+    const { views } = await testBuiltIns(hosting);
+    const plain = createRegistryApp(await testDatabase(), { assets: { builtIns: { views }, pages: TEST_PAGES }, staticHosting: hosting });
     const id = await plain.store.createWorkspace("plain");
     const response = await plain.app.request("/v1/components", {
       method: "POST",
@@ -393,6 +361,6 @@ describe("parts and render_view", () => {
       body: JSON.stringify({ manifest: note, part: { js: "x" } }),
     });
     expect(response.status).toBe(400);
-    expect(await response.json()).toMatchObject({ error: expect.stringContaining("can't serve parts") });
+    expect(await response.json()).toMatchObject({ error: expect.stringContaining("render_view runtime") });
   });
 });

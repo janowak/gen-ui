@@ -1,4 +1,12 @@
-export { mountAppMcp, type CatalogSource, type AppMcpOptions, type Mounted, type Snapshot } from "./runtime.js";
+export {
+  buildManifest,
+  mountAppMcp,
+  type CatalogSource,
+  type AppMcpOptions,
+  type ManifestOptions,
+  type Mounted,
+  type Snapshot,
+} from "./runtime.js";
 export {
   bundle,
   contentHash,

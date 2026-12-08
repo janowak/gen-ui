@@ -25,7 +25,8 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "MANIFEST.md"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",

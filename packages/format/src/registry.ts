@@ -3,7 +3,7 @@ import { Theme } from "./theme.js";
 import { PartFiles, Surface } from "./view.js";
 import type { Workflow } from "./workflow.js";
 
-/** Every workspace has it, and the end-user MCP serves it at `/w/<workspace>/mcp`. Admins add the others. */
+/** Every workspace has it, and its tool names carry no suffix. Admins add the others. */
 export const DEFAULT_ENVIRONMENT = "prod";
 
 /**
@@ -12,7 +12,7 @@ export const DEFAULT_ENVIRONMENT = "prod";
  */
 export const EnvironmentName = z.string().regex(/^[a-z][a-z0-9]{0,14}$/, "lowercase letters and digits, up to 15 characters");
 
-/** A workspace's handle in its end-user MCP address, `/w/<slug>/mcp`. Unique across the registry. */
+/** A workspace's short name, which the CLI and API accept in place of its id. Unique across the registry. */
 export const WorkspaceSlug = z
   .string()
   .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/, "lowercase letters, digits and single dashes")
@@ -123,7 +123,7 @@ export interface Catalog {
   /** The environment's own instructions; `serverInstructions` adds the workflows. */
   instructions: string | null;
   workflows: Workflow[];
-  /** Whether the end-user MCP offers the built-in render_form and render_chart. Default true. */
+  /** Whether the environment offers the built-in render_form and render_chart. Default true. */
   builtIns?: boolean;
 }
 

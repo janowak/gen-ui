@@ -1,13 +1,8 @@
-import { oauthProviderClient } from "@better-auth/oauth-provider/client";
 import { createAuthClient } from "better-auth/client";
 
-/** oauthProviderClient attaches the signed OAuth query to sign-in and consent requests, so the flow resumes after them. */
-export const authClient = createAuthClient({
-  baseURL: `${location.origin}/api/auth`,
-  plugins: [oauthProviderClient()],
-});
+export const authClient = createAuthClient({ baseURL: `${location.origin}/api/auth` });
 
-/** better-auth answers sign-in and consent with the next URL in the OAuth flow. */
+/** better-auth answers a social sign-in with the provider's URL to go to. */
 export function follow(data: unknown): boolean {
   const url = (data as { url?: string } | null)?.url;
   if (url) location.href = url;

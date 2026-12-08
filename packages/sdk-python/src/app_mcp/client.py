@@ -1,158 +1,105 @@
-"""app-mcp client: lists app-mcp's tools and prompts, and forwards calls to app-mcp's end-user MCP.
+"""app-mcp client: reads an environment's manifest and keeps it in memory.
 
-A port of `packages/sdk/src/client.ts`. Listing runs on a daemon thread with its own event loop,
-so the client works the same under `server.run()`, an ASGI server or an async main. Calls run on
-the caller's event loop.
+A port of `packages/sdk/src/client.ts`. Reads run on a daemon thread, so the client works the same
+under `server.run()`, an ASGI server or an async main, and never delays a tool call.
 
 The copy is checked in the background when it's used and older than `refresh_seconds`, and right
-away when app-mcp calls your refresh endpoint (`refresh_endpoint`).
+away when app-mcp calls your refresh endpoint (`refresh_endpoint`). While the manifest can't be
+read, the last copy keeps serving.
 """
 
 from __future__ import annotations
 
-import asyncio
+import json
 import logging
-import re
+import queue
 import threading
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from collections.abc import Callable
+from concurrent.futures import Future
 from typing import Any
 
 import httpx2
-from mcp import Client
-from mcp.client.streamable_http import streamable_http_client
-from mcp.shared.exceptions import MCPError
-from mcp.types import CallToolResult, GetPromptResult, Prompt, ReadResourceResult, TextContent, Tool
 
-UNAVAILABLE_TEXT = "app-mcp is unavailable right now, try again shortly."
+from .format import MANIFEST_FORMAT, Manifest, is_manifest
 
 Listener = Callable[[], None]
-ClientFactory = Callable[[], Client]
-RevisionSource = Callable[[], Awaitable[int]]
-
-_MCP_PATH = re.compile(r"/mcp/?$")
-
-
-@dataclass(frozen=True)
-class Snapshot:
-    """What app-mcp offers: the tools and prompts to mirror onto your server."""
-
-    tools: list[Tool]
-    prompts: list[Prompt]
-
-    def key(self) -> list[Any]:
-        return [[t.model_dump(mode="json") for t in self.tools], [p.model_dump(mode="json") for p in self.prompts]]
-
-
-def resource_uri(tool: Tool) -> str | None:
-    """`ui://` resource a tool renders into (MCP Apps)."""
-    ui = (tool.meta or {}).get("ui")
-    uri = ui.get("resourceUri") if isinstance(ui, dict) else None
-    return uri if isinstance(uri, str) else None
 
 
 class AppMcpClient:
-    """Use `connect_app_mcp`. Tools and prompts are kept in memory; `ui://` resources are fetched once."""
+    """Use `connect_app_mcp`."""
 
     def __init__(
         self,
         url: str,
-        token: str,
         *,
         refresh_seconds: float = 60,
-        timeout: float = 10,
-        client_factory: ClientFactory | None = None,
-        fetch_revision: RevisionSource | None = None,
+        timeout_seconds: float = 10,
+        transport: httpx2.BaseTransport | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._url = url
-        self._token = token
-        self._timeout = timeout
-        self._client_factory = client_factory
-        self._fetch_revision = fetch_revision
-        # The environment's revision sits next to its MCP: .../mcp -> .../revision.
-        self._revision_url = _MCP_PATH.sub("/revision", url) if _MCP_PATH.search(url) else None
+        self._max_age = refresh_seconds
         self._logger = logger or logging.getLogger("app-mcp")
-        self._snapshot: Snapshot | None = None
-        self._revision: int | None = None
+        self._http = httpx2.Client(timeout=timeout_seconds, transport=transport)
+        self._manifest: Manifest | None = None
+        self._etag: str | None = None
         self._checked_at = 0.0
-        self._resources: dict[str, ReadResourceResult] = {}
         self._listeners: list[Listener] = []
-        self._ready = threading.Event()
         self._closed = threading.Event()
-        self._interval = refresh_seconds
-        # One check at a time; a refresh asked for during a check gets one more check after it.
-        self._lock = asyncio.Lock()
-        self._requested = 0
-        self._completed = 0
-        self._loop = asyncio.new_event_loop()
-        self._thread = threading.Thread(target=self._run, name="app-mcp", daemon=True)
+        self._retry: threading.Timer | None = None
+        # One check at a time, on the worker thread. A refresh asked for while a check runs gets one more
+        # check after it (the running one may have read the manifest before the change): `_queued`.
+        self._lock = threading.Lock()
+        self._running = False
+        self._queued: Future[None] | None = None
+        self._work: queue.SimpleQueue[Future[None] | None] = queue.SimpleQueue()
+        self._thread = threading.Thread(target=self._worker, name="app-mcp", daemon=True)
         self._thread.start()
+        self._initial = self._schedule()
 
     def ready(self, timeout: float | None = None) -> bool:
-        """Blocks until the first load attempt finished, successful or not."""
-        return self._ready.wait(timeout)
+        """Blocks until the first load attempt finished, successful or not. False if `timeout` ran out first."""
+        try:
+            self._initial.result(timeout)
+        except TimeoutError:
+            return False
+        return True
 
-    def snapshot(self) -> Snapshot | None:
-        """The current tools and prompts, or None if app-mcp was never reached."""
-        return self._snapshot
+    def manifest(self) -> Manifest | None:
+        """The current manifest, or None if it was never read."""
+        return self._manifest
 
-    def resource(self, uri: str) -> ReadResourceResult | None:
-        """A `ui://` resource a current tool points at."""
-        return self._resources.get(uri)
+    def instructions(self) -> str | None:
+        """The environment's MCP instructions (its own, then its workflows without params), for your
+        server's own instructions (`MCPServer(name, instructions=...)`). Hosts read them when they
+        connect, so a long-lived server picks up a change at its next start."""
+        return self._manifest.get("instructions") if self._manifest else None
 
     def revision(self) -> int | None:
-        """The environment revision the current tools come from, or None before the first load."""
-        return self._revision
+        """The environment revision the current manifest is at, or None before the first load."""
+        return self._manifest["revision"] if self._manifest else None
 
     def refresh(self, at_least: int | None = None, *, wait: bool = True) -> None:
-        """Checks app-mcp's revision and re-lists its tools and prompts if it changed. Listeners run on the client's thread.
+        """Reads the manifest again if it changed. Listeners run on the client's thread.
 
         Args:
             at_least: Do nothing when this client already has this revision.
             wait: False starts the check in the background and returns at once.
         """
-        if at_least is not None and self._revision is not None and self._revision >= at_least:
+        if at_least is not None and self._manifest is not None and self._manifest["revision"] >= at_least:
             return
-        future = asyncio.run_coroutine_threadsafe(self._refresh(), self._loop)
+        future = self._schedule()
         if wait:
             future.result()
 
-    async def read_resource(self, uri: str) -> ReadResourceResult:
-        self._used()
-        cached = self._resources.get(uri)
-        if cached is not None:
-            return cached
-        async with self._session() as client:
-            return await client.read_resource(uri)
-
-    async def call_tool(self, name: str, arguments: dict[str, Any]) -> CallToolResult:
-        """Forwards a call to app-mcp. When app-mcp can't be reached, returns an error result the model can relay."""
-        self._used()
-        try:
-            async with self._session() as client:
-                return await client.call_tool(name, arguments)
-        except MCPError:
-            raise  # app-mcp answered with an error: let it surface as the tool's error
-        except Exception as error:
-            self._logger.warning("[app-mcp] %s failed, app-mcp unreachable: %s", name, error)
-            return CallToolResult(content=[TextContent(type="text", text=UNAVAILABLE_TEXT)], is_error=True)
-
-    async def get_prompt(self, name: str, arguments: dict[str, str]) -> GetPromptResult:
-        self._used()
-        try:
-            async with self._session() as client:
-                return await client.get_prompt(name, arguments)
-        except MCPError:
-            raise
-        except Exception as error:
-            self._logger.warning("[app-mcp] prompt %s failed, app-mcp unreachable: %s", name, error)
-            raise RuntimeError(UNAVAILABLE_TEXT) from error
+    def used(self) -> None:
+        """A host is using app-mcp's tools: an old copy is checked in the background, never delaying the caller."""
+        if self._max_age > 0 and not self._running and time.monotonic() - self._checked_at > self._max_age:
+            self.refresh(wait=False)
 
     def on_change(self, listener: Listener) -> Callable[[], None]:
-        """Calls `listener()` when app-mcp's tools or prompts change. Returns an unsubscribe function."""
+        """Calls `listener()` when the manifest changes. Returns an unsubscribe function."""
         self._listeners.append(listener)
 
         def unsubscribe() -> None:
@@ -162,9 +109,12 @@ class AppMcpClient:
         return unsubscribe
 
     def close(self) -> None:
-        """Stops listing."""
+        """Stops checking the manifest. The last copy stays readable."""
         self._closed.set()
+        if self._retry is not None:
+            self._retry.cancel()
         self._listeners.clear()
+        self._work.put(None)
 
     def __enter__(self) -> AppMcpClient:
         return self
@@ -172,127 +122,94 @@ class AppMcpClient:
     def __exit__(self, *_: object) -> None:
         self.close()
 
-    @asynccontextmanager
-    async def _session(self) -> AsyncIterator[Client]:
-        if self._client_factory is not None:
-            async with self._client_factory() as client:
-                yield client
-            return
-        headers = {"authorization": f"Bearer {self._token}"}
-        async with httpx2.AsyncClient(headers=headers, timeout=self._timeout) as http:
-            async with Client(streamable_http_client(self._url, http_client=http), read_timeout_seconds=self._timeout) as client:
-                yield client
+    def _schedule(self) -> Future[None]:
+        """A check that starts after this call: the queued one if there is one, else a new one."""
+        with self._lock:
+            if self._queued is None:
+                self._queued = Future()
+                if self._closed.is_set():
+                    self._queued.set_result(None)
+                    future, self._queued = self._queued, None
+                    return future
+                self._work.put(self._queued)
+            return self._queued
 
-    async def _load(self) -> None:
-        async with self._session() as client:
-            tools = list((await client.list_tools()).tools)
-            # No prompts capability until the environment has a workflow with params.
-            prompts = list((await client.list_prompts()).prompts) if client.server_capabilities.prompts else []
-            # A component's URI names its line, not its content: what it serves may have changed with the revision.
-            read: dict[str, ReadResourceResult] = {}
-            for tool in tools:
-                uri = resource_uri(tool)
-                if uri and uri not in read:
-                    read[uri] = await client.read_resource(uri)
-            self._resources.update(read)
-        snapshot = Snapshot(tools=tools, prompts=prompts)
-        if self._snapshot is not None and self._snapshot.key() == snapshot.key():
+    def _worker(self) -> None:
+        while True:
+            future = self._work.get()
+            if future is None:
+                self._http.close()
+                return
+            with self._lock:
+                self._queued = None
+                self._running = True
+            try:
+                self._check()
+            finally:
+                self._running = False
+                future.set_result(None)
+
+    def _load(self) -> None:
+        """Reads the manifest, sending the ETag it has so "nothing changed" comes back empty (304)."""
+        headers = {"accept": "application/json"}
+        if self._manifest is not None and self._etag:
+            headers["if-none-match"] = self._etag
+        response = self._http.get(self._url, headers=headers)
+        if response.status_code == 304:
             return
-        self._snapshot = snapshot
+        if not response.is_success:
+            raise RuntimeError(f"HTTP {response.status_code} from {self._url}")
+        manifest: Any = response.json()
+        if not is_manifest(manifest):
+            raise RuntimeError(
+                f"{self._url} is not an app-mcp environment manifest (format {MANIFEST_FORMAT}); update app-mcp-sdk if app-mcp is newer"
+            )
+        self._etag = response.headers.get("etag")
+        if self._manifest is not None and json.dumps(self._manifest, sort_keys=True) == json.dumps(manifest, sort_keys=True):
+            return
+        self._manifest = manifest
         for listener in list(self._listeners):
-            listener()
+            try:
+                listener()
+            except Exception:
+                self._logger.exception("[app-mcp] a manifest listener failed")
 
-    async def _latest_revision(self) -> int | None:
-        """app-mcp's current revision of this environment; None when it can't be asked (no `/revision` next to the URL)."""
-        if self._fetch_revision is not None:
-            return await self._fetch_revision()
-        if self._client_factory is not None or self._revision_url is None:
-            return None
-        headers = {"authorization": f"Bearer {self._token}"}
-        async with httpx2.AsyncClient(headers=headers, timeout=self._timeout) as http:
-            response = await http.get(self._revision_url)
-            response.raise_for_status()
-            return int(response.json()["revision"])
-
-    async def _check(self) -> None:
+    def _check(self) -> None:
         self._checked_at = time.monotonic()
         try:
-            latest = await self._latest_revision()
-            if self._snapshot is not None and latest is not None and latest == self._revision:
-                return
-            await self._load()
-            self._revision = latest
-        except Exception as error:  # keep serving the current tools
-            self._logger.warning("[app-mcp] could not list app-mcp's tools, keeping the current ones: %s", error)
-        # Keep only the resources current tools point at; old ones are read from app_mcp when asked for.
-        wanted = {resource_uri(t) for t in self._snapshot.tools} if self._snapshot else set()
-        for uri in [u for u in self._resources if u not in wanted]:
-            del self._resources[uri]
-
-    async def _refresh(self) -> None:
-        """Runs on the client's loop. Returns once a check that started after this call has finished."""
-        self._requested += 1
-        requested = self._requested
-        async with self._lock:
-            if self._completed >= requested:
-                return  # a check that started after this call already ran
-            started = self._requested
-            await self._check()
-            self._completed = started
-
-    def _used(self) -> None:
-        """A host is using app-mcp's tools: an old copy is checked in the background, never delaying the caller."""
-        if self._interval > 0 and not self._lock.locked() and time.monotonic() - self._checked_at > self._interval:
-            asyncio.run_coroutine_threadsafe(self._refresh(), self._loop)
-
-    async def _start(self) -> None:
-        try:
-            await self._refresh()
-        finally:
-            self._ready.set()
-        # Never loaded (app-mcp down or a bad token at start): no app-mcp tool is mounted to be used, so retry on a timer.
-        while self._snapshot is None and self._interval > 0 and not self._closed.is_set():
-            await asyncio.sleep(self._interval)
-            if not self._closed.is_set():
-                await self._refresh()
-
-    def _run(self) -> None:
-        asyncio.set_event_loop(self._loop)
-        self._loop.create_task(self._start())
-        self._loop.run_forever()
+            self._load()
+        except Exception as error:
+            self._logger.warning("[app-mcp] could not read the manifest, keeping the current one: %s", error)
+        # Never loaded (unreachable or wrong URL at start): retry on a timer.
+        if self._manifest is None and self._max_age > 0 and not self._closed.is_set():
+            self._retry = threading.Timer(self._max_age, lambda: self.refresh(wait=False))
+            self._retry.daemon = True
+            self._retry.start()
 
 
 def connect_app_mcp(
     url: str,
-    token: str,
     *,
     refresh_seconds: float = 60,
-    timeout: float = 10,
-    client_factory: ClientFactory | None = None,
-    fetch_revision: RevisionSource | None = None,
+    timeout_seconds: float = 10,
+    transport: httpx2.BaseTransport | None = None,
     logger: logging.Logger | None = None,
 ) -> AppMcpClient:
-    """Connects to one environment of app-mcp's end-user MCP, once per process.
+    """Reads an environment's manifest and keeps it in memory, once per process and environment, so
+    your server lists and runs app-mcp's tools with no round trip and nothing in the call path.
 
-    The URL picks the environment. A process that serves two environments connects twice.
+    The first read starts at once, in the background; `mount_app_mcp` waits for it.
 
     Args:
-        url: The workspace's end-user MCP, or your self-hosted app-mcp: e.g. https://mcp.app-mcp.example/w/<workspace>/mcp
-            for prod, https://mcp.app-mcp.example/w/<workspace>/<environment>/mcp for another environment.
-        token: Workspace server token (scope: server).
-        refresh_seconds: When app-mcp's tools are used and the copy is older than this, a check runs in the
-            background: one small request, and a re-list only if app-mcp changed. 0 checks only on refresh().
-        timeout: Per-request timeout in seconds.
-        client_factory: Builds the MCP client, for tests (e.g. an in-process server).
-        fetch_revision: Reads app-mcp's revision, for tests with client_factory. Without one, such clients
-            re-list on every check.
+        url: The environment manifest. `app-mcp env list` prints it for each environment
+            (`https://<assets>/e/<workspace id>/<environment>.json`), `app-mcp publish --out` writes it under
+            the directory you host, and `app-mcp serve` answers it at `http://localhost:4100/manifest.json`.
+            The URL alone picks the environment; to serve two, connect twice.
+        refresh_seconds: When app-mcp's tools are used and the copy is older than this, the manifest is
+            checked in the background: one conditional request, read again only if it changed. 0 checks
+            only on refresh(). While it was never read, it is also the retry interval.
+        timeout_seconds: Timeout for reading the manifest.
+        transport: An httpx2 transport for the requests, e.g. `httpx2.MockTransport` in tests.
+        logger: Where warnings go. Default: the "app-mcp" logger.
     """
-    return AppMcpClient(
-        url,
-        token,
-        refresh_seconds=refresh_seconds,
-        timeout=timeout,
-        client_factory=client_factory,
-        fetch_revision=fetch_revision,
-        logger=logger,
-    )
+    return AppMcpClient(url, refresh_seconds=refresh_seconds, timeout_seconds=timeout_seconds, transport=transport, logger=logger)

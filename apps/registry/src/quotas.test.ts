@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { createRegistryApp, type Quotas, type RateLimiter, type RegistryAppOptions } from "./app.js";
-import { loadAssets, testDatabase } from "./testing.js";
+import type { Quotas, RateLimiter, RegistryAppOptions } from "./app.js";
+import { testRegistry } from "./testing.js";
 
 const QUOTAS: Quotas = {
   workspacesPerPerson: 2,
@@ -32,8 +32,8 @@ function countingLimiter(allowed: number): RateLimiter {
   };
 }
 
-async function setup(options: Partial<RegistryAppOptions> = {}) {
-  const { app, store } = createRegistryApp(await testDatabase(), { assets: await loadAssets(), quotas: QUOTAS, ...options });
+async function setup(options: Pick<RegistryAppOptions, "quotas" | "rateLimits"> = {}) {
+  const { app, store } = await testRegistry({ quotas: QUOTAS, ...options });
   const workspace = await store.createWorkspace("acme");
   const admin = await store.createToken(workspace, "admin", "admin");
   const call = (method: string, path: string, body?: unknown) =>
@@ -49,7 +49,7 @@ describe("hosted quotas", () => {
   it("caps tokens, environments, invites and workflows per workspace", async () => {
     const { store, workspace } = await setup();
     await store.createToken(workspace, "publish", "ci");
-    await expect(store.createToken(workspace, "server", "sdk")).rejects.toThrow(/at most 2 tokens/);
+    await expect(store.createToken(workspace, "publish", "sdk")).rejects.toThrow(/at most 2 tokens/);
 
     await store.createEnvironment(workspace, "staging");
     await expect(store.createEnvironment(workspace, "preview")).rejects.toThrow(/at most 2 environments/);
@@ -73,12 +73,12 @@ describe("hosted quotas", () => {
     expect((await publish("survey", "1.0.0")).status).toBe(201);
     const third = await publish("poll", "1.0.0");
     expect(third.status).toBe(403);
-    expect((await third.json()).error).toMatch(/at most 2 components/);
+    expect(((await third.json()) as { error: string }).error).toMatch(/at most 2 components/);
 
     expect((await publish("rating", "1.0.1")).status).toBe(201);
     const fourth = await publish("rating", "1.0.2");
     expect(fourth.status).toBe(403);
-    expect((await fourth.json()).error).toMatch(/at most 3 new versions in 24 hours/);
+    expect(((await fourth.json()) as { error: string }).error).toMatch(/at most 3 new versions in 24 hours/);
     expect((await publish("rating", "1.0.1")).status).toBe(200);
   });
 
@@ -92,7 +92,7 @@ describe("hosted quotas", () => {
 
   it("caps nothing without quotas (self-hosted)", async () => {
     const { store, workspace } = await setup({ quotas: undefined });
-    for (const name of ["a", "b", "c"]) await store.createToken(workspace, "server", name);
+    for (const name of ["a", "b", "c"]) await store.createToken(workspace, "publish", name);
   });
 });
 
@@ -103,17 +103,5 @@ describe("rate limits", () => {
     const limited = await call("POST", "/v1/environments", { name: "preview" });
     expect(limited.status).toBe(429);
     expect((await call("GET", "/v1/environments")).status).toBe(200);
-  });
-
-  it("limits a workspace's end-user MCP", async () => {
-    const { app } = await setup({ rateLimits: { endUserMcp: countingLimiter(1) } });
-    const ping = () =>
-      app.request("/w/acme/mcp", {
-        method: "POST",
-        headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
-      });
-    expect((await ping()).status).not.toBe(429);
-    expect((await ping()).status).toBe(429);
   });
 });

@@ -8,7 +8,7 @@ import { serve as listen, type ServerType } from "@hono/node-server";
 import { McpServer, WebStandardStreamableHTTPServerTransport, type Transport } from "@modelcontextprotocol/server";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { localCatalog, type LocalCatalog, type LocalCatalogOptions, type ViewAssetUrls } from "./local.js";
-import { mountAppMcp, type Mounted } from "./runtime.js";
+import { buildManifest, mountAppMcp, type Mounted } from "./runtime.js";
 import { contentHash, viewBundles, type ViewBundle, type ViewName } from "./views.js";
 
 const require = createRequire(import.meta.url);
@@ -95,9 +95,8 @@ const rpcError = (status: number, message: string) =>
  * Each session gets its own server, mounted again when the catalog changes (`changed()`), which
  * tells the client its lists changed.
  *
- * Who connects decides the mode, as on the registry's end-user MCP: with any bearer token it's
- * upstream for @app-mcp/sdk (data tools on); without one it's a host talking to it directly, which
- * only renders.
+ * A host can connect to /mcp directly: it only renders, since this server has no data tools. Your own
+ * server reads /manifest.json through @app-mcp/sdk instead and serves it next to its data tools.
  */
 export function createLocalMcp(options: LocalMcpOptions) {
   const { catalog, views } = options;
@@ -113,13 +112,16 @@ export function createLocalMcp(options: LocalMcpOptions) {
   const mount = (server: McpServer, dataTools: boolean, assets?: ViewAssetUrls) =>
     mountAppMcp(server, {
       views,
-      registry: { snapshot: (name) => catalog.snapshot(name, assets), bundle: (name, ref) => catalog.bundle!(name, ref) },
+      registry: { snapshot: (name) => catalog.snapshot(name, assets) },
       environment,
       dataTools,
     });
 
+  const assetUrls = (origin?: string): ViewAssetUrls | undefined =>
+    origin && VIEW_PATH ? { shared: `${origin}${VIEW_PATH}`, parts: `${origin}${PARTS_PATH}` } : undefined;
+
   async function open(dataTools: boolean, origin?: string): Promise<Session> {
-    const assets = origin && VIEW_PATH ? { shared: `${origin}${VIEW_PATH}`, parts: `${origin}${PARTS_PATH}` } : undefined;
+    const assets = assetUrls(origin);
     const instructions = catalog.instructions();
     const server = new McpServer(
       { name: "app-mcp-local", title: "app-mcp (local)", version: "0.1.0" },
@@ -145,7 +147,7 @@ export function createLocalMcp(options: LocalMcpOptions) {
     }
     if (request.method !== "POST") return rpcError(400, "Missing mcp-session-id. Start with initialize.");
 
-    const session = await open(request.headers.has("authorization"), new URL(request.url).origin);
+    const session = await open(false, new URL(request.url).origin);
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: randomUUID,
       onsessioninitialized: (sessionId) => void sessions.set(sessionId, session),
@@ -163,7 +165,7 @@ export function createLocalMcp(options: LocalMcpOptions) {
   }
 
   return {
-    /** HTTP: the MCP at /mcp and its revision at /revision (what @app-mcp/sdk checks). */
+    /** HTTP: the MCP at /mcp, for a host connecting directly, and the manifest at /manifest.json, for @app-mcp/sdk. */
     async fetch(request: Request): Promise<Response> {
       const url = new URL(request.url);
       if (!options.anyHost && !LOCAL_HOSTS.has(url.hostname))
@@ -172,10 +174,13 @@ export function createLocalMcp(options: LocalMcpOptions) {
         );
       if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
       if (url.pathname === "/mcp") return withCors(await handleMcp(request));
-      if (url.pathname === "/revision" && request.method === "GET") {
-        const etag = `"${catalog.revision()}"`;
+      if (url.pathname === "/manifest.json" && request.method === "GET") {
+        // Views load files from the address the SDK's server read the manifest at.
+        const etag = `"${catalog.revision()}-${url.origin}"`;
         if (request.headers.get("if-none-match") === etag) return new Response(null, { status: 304, headers: { ...CORS, etag } });
-        return withCors(Response.json({ revision: catalog.revision() }, { headers: { etag, "cache-control": "no-store" } }));
+        const snapshot = await catalog.snapshot(environment, assetUrls(url.origin));
+        const manifest = buildManifest(snapshot, { views, environment, dataTools: true });
+        return withCors(Response.json(manifest, { headers: { etag, "cache-control": "no-cache" } }));
       }
       if (request.method === "GET" && VIEW_PATH && url.pathname.startsWith(VIEW_PATH)) {
         const name = url.pathname.slice(VIEW_PATH.length);
@@ -187,7 +192,7 @@ export function createLocalMcp(options: LocalMcpOptions) {
         const body = catalog.partFile(name);
         if (body !== undefined) return withCors(immutable(body, name));
       }
-      return withCors(Response.json({ error: "Not found. The MCP is at /mcp." }, { status: 404 }));
+      return withCors(Response.json({ error: "Not found. The MCP is at /mcp, the manifest at /manifest.json." }, { status: 404 }));
     },
     /** One client over a transport it owns, such as stdio. Only renders: no data tools. */
     async connect(transport: Transport): Promise<void> {

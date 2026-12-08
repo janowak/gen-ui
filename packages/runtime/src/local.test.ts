@@ -131,7 +131,7 @@ describe("localCatalog", () => {
     ]);
   });
 
-  it("moves the revision only when what's served changes, and keeps old bundles by hash", async () => {
+  it("moves the revision only when what's served changes, and keeps old builds as lines by hash", async () => {
     await component("rating", "rating", "1.0.0");
     const catalog = await localCatalog({ dirs: [join(dir, "rating")] });
     const first = catalog.components()[0]!.hash;
@@ -145,8 +145,12 @@ describe("localCatalog", () => {
     expect(reload.changed).toBe(true);
     expect(reload.lines[0]).toMatch(/^rating reloaded/);
     expect(catalog.revision()).toBe(2);
-    expect(await catalog.bundle("rating", first)).toBe("<p>rating 1.0.0</p>");
-    expect(await catalog.bundle("rating", catalog.components()[0]!.hash)).toBe("<p>rating 1.0.1</p>");
+    const snapshot = await catalog.snapshot("prod");
+    const current = catalog.components()[0]!.hash;
+    expect(snapshot.revision).toBe(2);
+    expect(snapshot.catalog.components[0]!.ref).toBe(current);
+    // Every build seen since start, keyed `<name>/<hash>` as the ui:// line URI names it.
+    expect(snapshot.lines).toEqual({ [`rating/${first}`]: "<p>rating 1.0.0</p>", [`rating/${current}`]: "<p>rating 1.0.1</p>" });
   });
 });
 

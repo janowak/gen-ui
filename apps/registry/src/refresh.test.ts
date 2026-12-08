@@ -1,8 +1,9 @@
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { createRegistryApp, type Refresher, type Store } from "./app.js";
-import { loadAssets, testDatabase } from "./testing.js";
+import { manifestKey } from "@app-mcp/runtime/publish";
+import type { Refresher, Store } from "./app.js";
+import { testRegistry } from "./testing.js";
 
 const html = (label: string) => `<!doctype html><html><body>${label}</body></html>`;
 const rating = () => ({
@@ -18,13 +19,12 @@ const workflow = {
   params: [],
 };
 
-let app: ReturnType<typeof createRegistryApp>["app"];
+let app: Awaited<ReturnType<typeof testRegistry>>["app"];
 let store: Store;
 let refresher: Refresher;
 let acme: string;
 let admin: string;
-let reader: string;
-let otherReader: string;
+let publisher: string;
 
 // The company's server: its refresh endpoint records what app-mcp sent and answers 202, slowly when asked.
 let receiver: Server;
@@ -42,12 +42,11 @@ function call(method: string, path: string, token?: string, body?: unknown, head
 const revision = async (environment = "prod") => (await store.environment(acme, environment))!.revision;
 
 beforeAll(async () => {
-  ({ app, store, refresher } = createRegistryApp(await testDatabase(), { assets: await loadAssets(), allowPrivateWebhooks: true }));
+  ({ app, store, refresher } = await testRegistry({ allowPrivateWebhooks: true }));
   acme = await store.createWorkspace("acme");
   await store.createEnvironment(acme, "staging");
   admin = await store.createToken(acme, "admin", "test");
-  reader = await store.createToken(acme, "server", "sdk");
-  otherReader = await store.createToken(await store.createWorkspace("other"), "server", "sdk");
+  publisher = await store.createToken(acme, "publish", "ci");
 
   receiver = createServer((req, res) => {
     let raw = "";
@@ -89,21 +88,30 @@ describe("revisions", () => {
     expect(await revision()).toBe(start + 5);
   });
 
-  it("are served next to the MCP, with an ETag", async () => {
-    const res = await call("GET", `/w/acme/revision`, reader);
+  it("are in the environment's manifest, served with an ETag until the next change", async () => {
+    const path = `/assets/${manifestKey(acme, "prod")}`;
+    const res = await call("GET", path);
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ revision: await revision() });
+    expect(res.headers.get("cache-control")).toBe("public, no-cache");
+    expect(res.headers.get("access-control-allow-origin")).toBe("*");
+    expect(await res.json()).toMatchObject({ environment: "prod", revision: await revision() });
     const etag = res.headers.get("etag")!;
-    expect((await call("GET", `/w/acme/revision`, reader, undefined, { "if-none-match": etag })).status).toBe(304);
-    expect(await (await call("GET", `/w/acme/staging/revision`, reader)).json()).toEqual({ revision: await revision("staging") });
+    expect(etag).toMatch(/^"[0-9a-f]+"$/);
+    const unchanged = await call("GET", path, undefined, undefined, { "if-none-match": etag });
+    expect(unchanged.status).toBe(304);
+    expect(unchanged.headers.get("etag")).toBe(etag);
 
-    expect((await call("GET", `/w/acme/revision`, otherReader)).status).toBe(403);
-    expect((await call("GET", `/w/acme/nope/revision`, reader)).status).toBe(404);
-    // Without a token only public workspaces answer, like their MCP.
-    expect((await call("GET", `/w/acme/revision`)).status).toBe(200);
-    await store.setHosted(acme, false);
-    expect((await call("GET", `/w/acme/revision`)).status).toBe(404);
-    await store.setHosted(acme, true);
+    await store.setInstructions(acme, "prod", "Acme, again.");
+    const changed = await call("GET", path, undefined, undefined, { "if-none-match": etag });
+    expect(changed.status).toBe(200);
+    expect(changed.headers.get("etag")).not.toBe(etag);
+    expect(await changed.json()).toMatchObject({ revision: await revision(), instructions: expect.stringContaining("Acme, again.") });
+
+    expect(await (await call("GET", `/assets/${manifestKey(acme, "staging")}`)).json()).toMatchObject({
+      environment: "staging",
+      revision: await revision("staging"),
+    });
+    expect((await call("GET", `/assets/${manifestKey(acme, "nope")}`)).status).toBe(404);
   });
 });
 
@@ -111,14 +119,19 @@ describe("refresh URLs", () => {
   it("are called after every change to their environment, with its revision", async () => {
     const set = await call("PUT", "/v1/environments/prod", admin, { refreshUrl });
     expect(set.status).toBe(200);
-    expect(await set.json()).toMatchObject({ name: "prod", refreshUrl, lastRefresh: null, path: `/w/acme/mcp` });
+    expect(await set.json()).toMatchObject({
+      name: "prod",
+      refreshUrl,
+      lastRefresh: null,
+      manifestUrl: `http://localhost/assets/${manifestKey(acme, "prod")}`,
+    });
 
     const published = await call("POST", "/v1/components", admin, { manifest: rating(), html: html("v1.1") });
     expect(published.status).toBe(201);
     await refresher.idle();
     expect(received).toEqual([{ type: "app-mcp.refresh", environment: "prod", revision: await revision() }]);
 
-    // Saves from the registry MCP go through the same store: theme, instructions and workflows too.
+    // Saves straight to the store are changes too: theme, instructions and workflows.
     await store.setTheme(acme, "prod", null);
     await refresher.idle();
     expect(received.at(-1)).toEqual({ type: "app-mcp.refresh", environment: "prod", revision: await revision() });
@@ -128,7 +141,7 @@ describe("refresh URLs", () => {
     await refresher.idle();
     expect(received).toHaveLength(2);
 
-    const { environments } = (await (await call("GET", "/v1/environments", reader)).json()) as {
+    const { environments } = (await (await call("GET", "/v1/environments", publisher)).json()) as {
       environments: { name: string; lastRefresh: unknown }[];
     };
     expect(environments.find((e) => e.name === "prod")?.lastRefresh).toMatchObject({ ok: true, status: 202 });
@@ -155,7 +168,7 @@ describe("refresh URLs", () => {
   });
 
   it("must be public https unless private webhooks are allowed, and are set by admins", async () => {
-    const strict = createRegistryApp(await testDatabase(), { assets: await loadAssets() });
+    const strict = await testRegistry();
     const ws = await strict.store.createWorkspace("strict");
     const token = await strict.store.createToken(ws, "admin", "test");
     const put = (body: unknown, as = token) =>

@@ -35,6 +35,4 @@ export interface RateLimiter {
 export interface RateLimits {
   /** Changes through the /v1 API: publishing, environments, workflows, tokens… */
   writes?: RateLimiter;
-  /** Requests to a workspace's end-user MCP, public and server alike. */
-  endUserMcp?: RateLimiter;
 }
